@@ -8,18 +8,23 @@
 #include <sys/stat.h>
 #include <time.h>
 
-static char     *g_host_clip_text = NULL;
-static uint32_t *g_host_clip_img  = NULL;
-static int       g_host_clip_w    = 0;
-static int       g_host_clip_h    = 0;
+#define AS_HOST_CLIP_UNITS 10
+static int       g_host_clip_unit = 0;
+static char     *g_host_clip_text[AS_HOST_CLIP_UNITS];
+static uint32_t *g_host_clip_img[AS_HOST_CLIP_UNITS];
+static int       g_host_clip_w[AS_HOST_CLIP_UNITS];
+static int       g_host_clip_h[AS_HOST_CLIP_UNITS];
 
 int  as_plat_init(AsApp *app) { (void)app; return 1; }
 void as_plat_shutdown(AsApp *app)
 {
     (void)app;
-    free(g_host_clip_text); g_host_clip_text = NULL;
-    free(g_host_clip_img);  g_host_clip_img = NULL;
-    g_host_clip_w = g_host_clip_h = 0;
+    for (int i = 0; i < AS_HOST_CLIP_UNITS; i++) {
+        free(g_host_clip_text[i]); g_host_clip_text[i] = NULL;
+        free(g_host_clip_img[i]);  g_host_clip_img[i] = NULL;
+        g_host_clip_w[i] = g_host_clip_h[i] = 0;
+    }
+    g_host_clip_unit = 0;
 }
 void as_plat_present(AsApp *app) { (void)app; }
 int  as_plat_poll_event(AsApp *app, AsEvent *ev) { (void)app; if (ev) ev->type = AS_EV_QUIT; return 1; }
@@ -62,38 +67,54 @@ int as_plat_file_exists(const char *path)
     return (path && *path && stat(path, &st) == 0);
 }
 
+void as_plat_clip_set_unit(int unit)
+{
+    if (unit < 0) unit = 0;
+    if (unit >= AS_HOST_CLIP_UNITS) unit %= AS_HOST_CLIP_UNITS;
+    g_host_clip_unit = unit;
+}
+
+int as_plat_clip_get_unit(void)
+{
+    return g_host_clip_unit;
+}
+
 int as_plat_clip_write_text(const char *text)
 {
-    free(g_host_clip_text);
-    g_host_clip_text = text ? as_strdup(text) : NULL;
-    return g_host_clip_text != NULL;
+    int u = g_host_clip_unit;
+    free(g_host_clip_text[u]);
+    g_host_clip_text[u] = text ? as_strdup(text) : NULL;
+    return g_host_clip_text[u] != NULL;
 }
 
 char *as_plat_clip_read_text(void)
 {
-    return g_host_clip_text ? as_strdup(g_host_clip_text) : NULL;
+    int u = g_host_clip_unit;
+    return g_host_clip_text[u] ? as_strdup(g_host_clip_text[u]) : NULL;
 }
 
 int as_plat_clip_write_ilbm(const uint32_t *argb, int w, int h)
 {
     if (!argb || w <= 0 || h <= 0) return 0;
-    free(g_host_clip_img);
+    int u = g_host_clip_unit;
+    free(g_host_clip_img[u]);
     size_t sz = (size_t)w * (size_t)h * sizeof(uint32_t);
-    g_host_clip_img = (uint32_t *)malloc(sz);
-    if (!g_host_clip_img) return 0;
-    memcpy(g_host_clip_img, argb, sz);
-    g_host_clip_w = w; g_host_clip_h = h;
+    g_host_clip_img[u] = (uint32_t *)malloc(sz);
+    if (!g_host_clip_img[u]) return 0;
+    memcpy(g_host_clip_img[u], argb, sz);
+    g_host_clip_w[u] = w; g_host_clip_h[u] = h;
     return 1;
 }
 
 int as_plat_clip_read_ilbm(uint32_t **argb_out, int *w_out, int *h_out)
 {
-    if (!g_host_clip_img || g_host_clip_w <= 0 || g_host_clip_h <= 0) return 0;
-    size_t sz = (size_t)g_host_clip_w * (size_t)g_host_clip_h * sizeof(uint32_t);
+    int u = g_host_clip_unit;
+    if (!g_host_clip_img[u] || g_host_clip_w[u] <= 0 || g_host_clip_h[u] <= 0) return 0;
+    size_t sz = (size_t)g_host_clip_w[u] * (size_t)g_host_clip_h[u] * sizeof(uint32_t);
     uint32_t *cp = (uint32_t *)malloc(sz);
     if (!cp) return 0;
-    memcpy(cp, g_host_clip_img, sz);
-    *argb_out = cp; *w_out = g_host_clip_w; *h_out = g_host_clip_h;
+    memcpy(cp, g_host_clip_img[u], sz);
+    *argb_out = cp; *w_out = g_host_clip_w[u]; *h_out = g_host_clip_h[u];
     return 1;
 }
 

@@ -304,6 +304,92 @@ int main(void)
         as_wb_destroy(wf);
     }
 
+    /* 12. Enhanced Clipboard Support Tests */
+    {
+        AsWorkbook *wc = as_wb_create();
+        AsSheet *cs = wc->sheets[0];
+        as_sheet_set_cell(wc, 0, 0, 0, "10", 0);        /* A1 = 10 */
+        as_sheet_set_cell(wc, 0, 1, 0, "20", 0);        /* B1 = 20 */
+        as_sheet_set_cell(wc, 0, 2, 0, "=A1+$B$1", 0);  /* C1 = 30 */
+        as_sheet_set_cell(wc, 0, 0, 1, "50", 0);        /* A2 = 50 */
+        AsCellStyle bold_st = as_default_style();
+        bold_st.flags = AS_STYLE_BOLD;
+        bold_st.bg_argb = 0xFFFFFFCC;
+        as_sheet_set_style(wc, 0, 2, 0, &bold_st);
+        as_wb_recalc(wc);
+
+        /* Copy C1 */
+        cs->sel_c0 = cs->sel_c1 = 2; cs->sel_r0 = cs->sel_r1 = 0;
+        char *tsv = NULL;
+        as_sheet_copy_selection(wc, 0, &tsv);
+        CHECK(tsv && strcmp(tsv, "30") == 0, "copy selection TSV output");
+        free(tsv);
+
+        /* Paste Special: All to C2 -> formula shifts to =A2+$B$1 (70) & bold style copied */
+        as_sheet_paste_special(wc, 0, 2, 1, AS_PASTE_ALL);
+        as_wb_recalc(wc);
+        AsCell *c2 = as_sheet_get(cs, 2, 1);
+        CHECK(c2 && approx(c2->num_val, 70.0), "paste all shifts relative formula & keeps $ anchor");
+        CHECK(c2 && (c2->style.flags & AS_STYLE_BOLD), "paste all copies cell style");
+
+        /* Paste Special: Values Only to D2 -> literal 30 (not formula) */
+        as_sheet_paste_special(wc, 0, 3, 1, AS_PASTE_VALUES);
+        AsCell *d2 = as_sheet_get(cs, 3, 1);
+        CHECK(d2 && d2->type == AS_CELL_NUMBER && approx(d2->num_val, 30.0), "paste values only");
+
+        /* Paste Special: Formats Only to A2 -> keeps value 50, gets bold style */
+        as_sheet_paste_special(wc, 0, 0, 1, AS_PASTE_FORMATS);
+        AsCell *a2 = as_sheet_get(cs, 0, 1);
+        CHECK(a2 && approx(a2->num_val, 50.0) && (a2->style.flags & AS_STYLE_BOLD), "paste formats only");
+
+        /* Paste Special: Formulas Only to E2 -> keeps destination non-bold style, shifts formula */
+        as_sheet_set_cell(wc, 0, 4, 1, "999", 0);
+        as_sheet_paste_special(wc, 0, 4, 1, AS_PASTE_FORMULAS);
+        AsCell *e2 = as_sheet_get(cs, 4, 1);
+        CHECK(e2 && e2->type == AS_CELL_FORMULA && !(e2->style.flags & AS_STYLE_BOLD), "paste formulas only");
+
+        /* Copy 2x1 range A1:B1 and Paste Transpose to A4 -> A4=10, A5=20 */
+        cs->sel_c0 = 0; cs->sel_r0 = 0; cs->sel_c1 = 1; cs->sel_r1 = 0;
+        as_sheet_copy_selection(wc, 0, NULL);
+        as_sheet_paste_special(wc, 0, 0, 3, AS_PASTE_TRANSPOSE);
+        CHECK(approx(as_sheet_get(cs, 0, 3)->num_val, 10.0) &&
+              approx(as_sheet_get(cs, 0, 4)->num_val, 20.0), "paste transpose");
+
+        /* Clipboard History recall (slot 1 is previous copy of C1 = 30) */
+        CHECK(wc->clip_hist_count == 2, "clipboard history records 2 slots");
+        CHECK(as_wb_clip_history_select(wc, 1), "clipboard history recall slot #2");
+        as_sheet_paste_special(wc, 0, 5, 0, AS_PASTE_VALUES);
+        CHECK(approx(as_sheet_get(cs, 5, 0)->num_val, 30.0), "recalled clipboard slot pastes correctly");
+
+        /* Copy CSV with comma quoting & Delimited CSV paste */
+        as_sheet_set_cell(wc, 0, 0, 6, "Hello, Amiga", 0);
+        as_sheet_set_cell(wc, 0, 1, 6, "68060", 0);
+        cs->sel_c0 = 0; cs->sel_r0 = 6; cs->sel_c1 = 1; cs->sel_r1 = 6;
+        char *csv = NULL;
+        as_sheet_copy_csv(wc, 0, &csv);
+        CHECK(csv && strcmp(csv, "\"Hello, Amiga\",68060") == 0, "copy selection as RFC 4180 CSV");
+        as_sheet_paste_delimited(wc, 0, 0, 7, csv);
+        free(csv);
+        CHECK(as_sheet_get(cs, 0, 7) && strcmp(as_sheet_get(cs, 0, 7)->raw, "Hello, Amiga") == 0 &&
+              approx(as_sheet_get(cs, 1, 7)->num_val, 68060.0), "delimited CSV auto-detect paste");
+
+        /* Multi-unit Amiga Clipboard isolation (units 0..9) */
+        as_plat_clip_set_unit(0);
+        as_plat_clip_write_text("UnitZero");
+        as_plat_clip_set_unit(3);
+        as_plat_clip_write_text("UnitThree");
+        as_plat_clip_set_unit(0);
+        char *u0 = as_plat_clip_read_text();
+        as_plat_clip_set_unit(3);
+        char *u3 = as_plat_clip_read_text();
+        CHECK(u0 && strcmp(u0, "UnitZero") == 0 && u3 && strcmp(u3, "UnitThree") == 0,
+              "multi-unit Amiga clipboard isolation (units 0-9)");
+        free(u0); free(u3);
+        as_plat_clip_set_unit(0);
+
+        as_wb_destroy(wc);
+    }
+
     as_app_shutdown(&app);
     printf("ALL %d AISHEET REGRESSION TESTS PASSED!\n", g_pass);
     return 0;

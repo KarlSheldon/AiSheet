@@ -88,9 +88,17 @@ static struct NewMenu as_newmenu[] = {
     { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
     { NM_ITEM,  (STRPTR)"Cut",                    (STRPTR)"X", 0, 0, (APTR)AS_CMD_CUT },
     { NM_ITEM,  (STRPTR)"Copy",                   (STRPTR)"C", 0, 0, (APTR)AS_CMD_COPY },
+    { NM_ITEM,  (STRPTR)"Copy Selection as CSV",  0,           0, 0, (APTR)AS_CMD_CLIP_COPY_CSV },
     { NM_ITEM,  (STRPTR)"Copy Selection as ILBM", 0,           0, 0, (APTR)AS_CMD_CLIP_COPY_ILBM },
     { NM_ITEM,  (STRPTR)"Paste",                  (STRPTR)"V", 0, 0, (APTR)AS_CMD_PASTE },
     { NM_ITEM,  (STRPTR)"Paste Values Only",      0,           0, 0, (APTR)AS_CMD_PASTE_VALUES },
+    { NM_ITEM,  (STRPTR)"Paste Formulas Only",    0,           0, 0, (APTR)AS_CMD_PASTE_FORMULAS },
+    { NM_ITEM,  (STRPTR)"Paste Formats Only",     0,           0, 0, (APTR)AS_CMD_PASTE_FORMATS },
+    { NM_ITEM,  (STRPTR)"Paste Transpose",        0,           0, 0, (APTR)AS_CMD_PASTE_TRANSPOSE },
+    { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
+    { NM_ITEM,  (STRPTR)"Clipboard History...",   0,           0, 0, (APTR)AS_CMD_CLIP_HISTORY },
+    { NM_ITEM,  (STRPTR)"Cycle Clipboard Unit (0-9)", 0,       0, 0, (APTR)AS_CMD_CLIP_UNIT_CYCLE },
+    { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
     { NM_ITEM,  (STRPTR)"Clear",                  0,           0, 0, (APTR)AS_CMD_CLEAR_CELLS },
     { NM_ITEM,  (STRPTR)"Select All",             (STRPTR)"A", 0, 0, (APTR)AS_CMD_SELECT_ALL },
     { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
@@ -236,12 +244,26 @@ int as_plat_file_exists(const char *path)
 
 /* ==================== Amiga Clipboard (iffparse.library / clipboard.device) ==================== */
 
+static int g_clip_unit = 0;
+
+void as_plat_clip_set_unit(int unit)
+{
+    if (unit < 0) unit = 0;
+    if (unit > 9) unit %= 10;
+    g_clip_unit = unit;
+}
+
+int as_plat_clip_get_unit(void)
+{
+    return g_clip_unit;
+}
+
 int as_plat_clip_write_text(const char *text)
 {
     if (!IFFParseBase || !text) return 0;
     struct IFFHandle *iff = AllocIFF();
     if (!iff) return 0;
-    iff->iff_Stream = (ULONG)OpenClipboard(PRIMARY_CLIP);
+    iff->iff_Stream = (ULONG)OpenClipboard((ULONG)g_clip_unit);
     if (!iff->iff_Stream) { FreeIFF(iff); return 0; }
     InitIFFasClip(iff);
     int ok = 0;
@@ -266,7 +288,7 @@ char *as_plat_clip_read_text(void)
     if (!IFFParseBase) return NULL;
     struct IFFHandle *iff = AllocIFF();
     if (!iff) return NULL;
-    iff->iff_Stream = (ULONG)OpenClipboard(PRIMARY_CLIP);
+    iff->iff_Stream = (ULONG)OpenClipboard((ULONG)g_clip_unit);
     if (!iff->iff_Stream) { FreeIFF(iff); return NULL; }
     InitIFFasClip(iff);
     char *out = NULL;
@@ -303,7 +325,7 @@ int as_plat_clip_write_ilbm(const uint32_t *argb, int w, int h)
     struct IFFHandle *iff = AllocIFF();
     int ok = 0;
     if (iff) {
-        iff->iff_Stream = (ULONG)OpenClipboard(PRIMARY_CLIP);
+        iff->iff_Stream = (ULONG)OpenClipboard((ULONG)g_clip_unit);
         if (iff->iff_Stream) {
             InitIFFasClip(iff);
             if (OpenIFF(iff, IFFF_WRITE) == 0) {
@@ -336,33 +358,114 @@ int as_plat_clip_write_ilbm(const uint32_t *argb, int w, int h)
     return ok;
 }
 
-int as_plat_clip_read_ilbm(uint32_t **argb_out, int *w_out, int *h_out)
+static int clip_read_ilbm_iffparse(uint32_t **argb_out, int *w_out, int *h_out)
 {
-    (void)argb_out; (void)w_out; (void)h_out;
-    /* Clipboard ILBM read supported via DataTypes DTST_CLIPBOARD */
-    if (!DataTypesBase) return 0;
-    Object *dto = NewDTObject((APTR)0,
-        DTA_SourceType, DTST_CLIPBOARD,
-        DTA_GroupID, GID_PICTURE,
-        PDTA_Remap, FALSE,
-        TAG_DONE);
-    if (!dto) return 0;
+    if (!IFFParseBase || !argb_out || !w_out || !h_out) return 0;
+    struct IFFHandle *iff = AllocIFF();
+    if (!iff) return 0;
+    iff->iff_Stream = (ULONG)OpenClipboard((ULONG)g_clip_unit);
+    if (!iff->iff_Stream) { FreeIFF(iff); return 0; }
+    InitIFFasClip(iff);
+
+    uint8_t *buf = NULL;
+    size_t len = 0, cap = 0;
     int ok = 0;
-    struct BitMapHeader *bmhd = NULL;
-    if (DoDTMethod(dto, NULL, NULL, DTM_PROCLAYOUT, NULL, TRUE)) {
-        GetDTAttrs(dto, PDTA_BitMapHeader, (ULONG)&bmhd, TAG_DONE);
-        if (bmhd && bmhd->bmh_Width > 0 && bmhd->bmh_Height > 0 && bmhd->bmh_Width <= 2048 && bmhd->bmh_Height <= 2048) {
-            int w = bmhd->bmh_Width, h = bmhd->bmh_Height;
-            uint32_t *argb = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
-            if (argb) {
-                DoDTMethod(dto, NULL, NULL, PDTM_READPIXELARRAY, argb, PBPAFMT_ARGB, (ULONG)(w * 4), 0, 0, (ULONG)w, (ULONG)h);
-                *argb_out = argb; *w_out = w; *h_out = h;
-                ok = 1;
+    if (OpenIFF(iff, IFFF_READ) == 0) {
+        static const LONG stops[8] = {
+            MAKE_ID('I','L','B','M'), MAKE_ID('B','M','H','D'),
+            MAKE_ID('I','L','B','M'), MAKE_ID('C','M','A','P'),
+            MAKE_ID('I','L','B','M'), MAKE_ID('C','A','M','G'),
+            MAKE_ID('I','L','B','M'), MAKE_ID('B','O','D','Y')
+        };
+        if (StopChunks(iff, (LONG *)stops, 4) == 0) {
+            cap = 4096;
+            buf = (uint8_t *)malloc(cap);
+            if (buf) {
+                memcpy(buf, "FORM\0\0\0\0ILBM", 12);
+                len = 12;
+                while (ParseIFF(iff, IFFPARSE_SCAN) == 0) {
+                    struct ContextNode *cn = CurrentChunk(iff);
+                    if (!cn || cn->cn_Type != MAKE_ID('I','L','B','M') || cn->cn_Size <= 0) continue;
+                    size_t csz = (size_t)cn->cn_Size;
+                    size_t pad = csz & 1U;
+                    if (len + 8 + csz + pad > 8U * 1024U * 1024U) break;
+                    if (len + 8 + csz + pad > cap) {
+                        size_t ncap = cap * 2;
+                        while (ncap < len + 8 + csz + pad) ncap *= 2;
+                        uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+                        if (!nb) break;
+                        buf = nb; cap = ncap;
+                    }
+                    ULONG id = (ULONG)cn->cn_ID;
+                    buf[len++] = (uint8_t)((id >> 24) & 0xFF);
+                    buf[len++] = (uint8_t)((id >> 16) & 0xFF);
+                    buf[len++] = (uint8_t)((id >> 8) & 0xFF);
+                    buf[len++] = (uint8_t)(id & 0xFF);
+                    buf[len++] = (uint8_t)((csz >> 24) & 0xFF);
+                    buf[len++] = (uint8_t)((csz >> 16) & 0xFF);
+                    buf[len++] = (uint8_t)((csz >> 8) & 0xFF);
+                    buf[len++] = (uint8_t)(csz & 0xFF);
+                    LONG rd = ReadChunkBytes(iff, buf + len, (LONG)csz);
+                    if (rd == (LONG)csz) {
+                        len += csz;
+                        if (pad) buf[len++] = 0;
+                    } else {
+                        len -= 8;
+                    }
+                }
+                if (len > 12) {
+                    uint32_t fsz = (uint32_t)(len - 8);
+                    buf[4] = (uint8_t)((fsz >> 24) & 0xFF);
+                    buf[5] = (uint8_t)((fsz >> 16) & 0xFF);
+                    buf[6] = (uint8_t)((fsz >> 8) & 0xFF);
+                    buf[7] = (uint8_t)(fsz & 0xFF);
+                    ok = as_img_decode_ilbm_mem(buf, len, argb_out, w_out, h_out);
+                }
             }
         }
+        CloseIFF(iff);
     }
-    DisposeDTObject(dto);
+    free(buf);
+    CloseClipboard((struct ClipboardHandle *)iff->iff_Stream);
+    FreeIFF(iff);
     return ok;
+}
+
+int as_plat_clip_read_ilbm(uint32_t **argb_out, int *w_out, int *h_out)
+{
+    if (!argb_out || !w_out || !h_out) return 0;
+    /* Unit 0: try DataTypes DTST_CLIPBOARD first (supports PNG/JPEG/GIF/ILBM via DataTypes) */
+    if (g_clip_unit == 0 && DataTypesBase) {
+        Object *dto = NewDTObject((APTR)0,
+            DTA_SourceType, DTST_CLIPBOARD,
+            DTA_GroupID, GID_PICTURE,
+            PDTA_DestMode, PMODE_V43,
+            PDTA_Remap, FALSE,
+            TAG_DONE);
+        if (dto) {
+            int ok = 0;
+            struct BitMapHeader *bmhd = NULL;
+            if (DoDTMethod(dto, NULL, NULL, DTM_PROCLAYOUT, NULL, TRUE)) {
+                GetDTAttrs(dto, PDTA_BitMapHeader, (ULONG)&bmhd, TAG_DONE);
+                if (bmhd && bmhd->bmh_Width > 0 && bmhd->bmh_Height > 0 &&
+                    bmhd->bmh_Width <= 2048 && bmhd->bmh_Height <= 2048) {
+                    int w = bmhd->bmh_Width, h = bmhd->bmh_Height;
+                    uint32_t *argb = (uint32_t *)calloc((size_t)w * (size_t)h, sizeof(uint32_t));
+                    if (argb) {
+                        DoDTMethod(dto, NULL, NULL, PDTM_READPIXELARRAY, argb, PBPAFMT_ARGB,
+                                   (ULONG)(w * 4), 0, 0, (ULONG)w, (ULONG)h);
+                        for (int i = 0; i < w * h; i++) argb[i] |= 0xFF000000U;
+                        *argb_out = argb; *w_out = w; *h_out = h;
+                        ok = 1;
+                    }
+                }
+            }
+            DisposeDTObject(dto);
+            if (ok) return 1;
+        }
+    }
+    /* Direct iffparse.library FORM ILBM fallback (works on all units 0-9 & OS 3.1+) */
+    return clip_read_ilbm_iffparse(argb_out, w_out, h_out);
 }
 
 /* ==================== Amiga DataTypes (datatypes.library v39+) ==================== */

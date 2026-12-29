@@ -239,12 +239,18 @@ enum {
     AS_CMD_COPY,
     AS_CMD_PASTE,
     AS_CMD_PASTE_VALUES,
+    AS_CMD_PASTE_FORMULAS,
+    AS_CMD_PASTE_FORMATS,
+    AS_CMD_PASTE_TRANSPOSE,
     AS_CMD_CLEAR_CELLS,
     AS_CMD_SELECT_ALL,
     AS_CMD_FIND,
     AS_CMD_REPLACE,
     AS_CMD_GOTO_CELL,
     AS_CMD_CLIP_COPY_ILBM,
+    AS_CMD_CLIP_COPY_CSV,
+    AS_CMD_CLIP_UNIT_CYCLE,
+    AS_CMD_CLIP_HISTORY,
 
     AS_CMD_ZOOM_IN = 300,
     AS_CMD_ZOOM_OUT,
@@ -342,7 +348,17 @@ enum {
     AS_MODAL_RENAME_SHEET,
     AS_MODAL_ABOUT,
     AS_MODAL_HELP,
-    AS_MODAL_FONT_PICKER
+    AS_MODAL_FONT_PICKER,
+    AS_MODAL_CLIP_HISTORY
+};
+
+/* Paste Special modes */
+enum {
+    AS_PASTE_ALL       = 0,
+    AS_PASTE_VALUES    = 1,
+    AS_PASTE_FORMULAS  = 2,
+    AS_PASTE_FORMATS   = 3,
+    AS_PASTE_TRANSPOSE = 4
 };
 
 /* Platform events */
@@ -399,6 +415,17 @@ typedef struct AsNamedRange {
     uint32_t c0, r0, c1, r1;
 } AsNamedRange;
 
+#define AS_CLIP_HIST_MAX 8
+
+typedef struct AsClipSlot {
+    uint32_t     src_c0, src_r0;
+    uint32_t     cols, rows;
+    char       **raws;
+    char       **vals;
+    AsCellStyle *styles;
+    char         label[64];
+} AsClipSlot;
+
 typedef struct AsWorkbook {
     AsSheet     *sheets[AS_MAX_SHEETS];
     int          sheet_count;
@@ -415,11 +442,16 @@ typedef struct AsWorkbook {
     /* Named ranges (Excel / Lotus 1-2-3 / SuperCalc) */
     AsNamedRange names[AS_MAX_NAMES];
     int          name_count;
-    /* Internal clipboard for rich cells */
+    /* Enhanced Clipboard with 8-slot history & formula/value/style preservation */
+    uint32_t     clip_src_c0;
+    uint32_t     clip_src_r0;
     uint32_t     clip_cols;
     uint32_t     clip_rows;
     char       **clip_raws;
+    char       **clip_vals;
     AsCellStyle *clip_styles;
+    AsClipSlot   clip_hist[AS_CLIP_HIST_MAX];
+    int          clip_hist_count;
 } AsWorkbook;
 
 typedef struct AsApp {
@@ -431,6 +463,7 @@ typedef struct AsApp {
     int         dpi_x, dpi_y;    /* Screen DPI (default 96x96; AGA non-laced 72x36) */
     int         fit_mode;        /* 0=manual, 1=fit-width, 2=fit-sheet */
     int         default_font_id; /* Auto-selected outline font if loaded */
+    int         clip_unit;       /* Amiga clipboard.device unit 0..9 */
     int         use_toolbar_lib;
     int         use_win_menu;
     int         tabbed_toolbars; /* 1 = tabbed top toolbar (default), 0 = stacked */
@@ -511,8 +544,12 @@ int         as_sheet_remove_duplicates(AsWorkbook *wb, int sheet_idx);
 int         as_sheet_text_to_columns(AsWorkbook *wb, int sheet_idx, char delim);
 void        as_sheet_transpose_selection(AsWorkbook *wb, int sheet_idx);
 void        as_sheet_copy_selection(AsWorkbook *wb, int sheet_idx, char **tsv_out);
+void        as_sheet_copy_csv(AsWorkbook *wb, int sheet_idx, char **csv_out);
 void        as_sheet_paste_tsv(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, const char *tsv);
+void        as_sheet_paste_delimited(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, const char *text);
 void        as_sheet_paste_internal(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, int values_only);
+void        as_sheet_paste_special(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, int paste_mode);
+int         as_wb_clip_history_select(AsWorkbook *wb, int hist_idx);
 int         as_sheet_add_image(AsSheet *sh, const uint32_t *argb, int iw, int ih,
                                int x, int y, int w, int h, const char *src_path);
 int         as_sheet_add_textblock(AsSheet *sh, const char *text, int x, int y, int w, int h);
@@ -592,7 +629,9 @@ int      as_plat_font_dialog(AsApp *app, char *font_name_out, size_t cap, int *s
 size_t   as_plat_avail_mem(void);
 void     as_plat_get_date(int *year, int *month, int *day);
 int      as_plat_file_exists(const char *path);
-/* Amiga Clipboard (IFF FTXT + ILBM via iffparse.library / clipboard.device) */
+/* Amiga Clipboard (IFF FTXT + ILBM via iffparse.library / clipboard.device units 0..9) */
+void     as_plat_clip_set_unit(int unit);
+int      as_plat_clip_get_unit(void);
 int      as_plat_clip_write_text(const char *text);
 char    *as_plat_clip_read_text(void);
 int      as_plat_clip_write_ilbm(const uint32_t *argb, int w, int h);

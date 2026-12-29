@@ -337,9 +337,22 @@ void as_ui_dispatch_cmd(AsApp *app, int cmd)
                 for (uint32_t r = r0; r <= r1; r++)
                     for (uint32_t c = c0; c <= c1; c++)
                         as_sheet_clear_cell(app->wb, app->wb->active_sheet, c, r, 1);
-                as_strlcpy(app->status_msg, "Cut to Amiga Clipboard", sizeof(app->status_msg));
+                snprintf(app->status_msg, sizeof(app->status_msg),
+                         "Cut to Amiga Clipboard (Unit %d)", app->clip_unit);
             } else {
-                as_strlcpy(app->status_msg, "Copied to Amiga Clipboard (FTXT)", sizeof(app->status_msg));
+                snprintf(app->status_msg, sizeof(app->status_msg),
+                         "Copied to Amiga Clipboard Unit %d (FTXT)", app->clip_unit);
+            }
+            break;
+        }
+        case AS_CMD_CLIP_COPY_CSV: {
+            char *csv = NULL;
+            as_sheet_copy_csv(app->wb, app->wb->active_sheet, &csv);
+            if (csv) {
+                as_plat_clip_write_text(csv);
+                free(csv);
+                snprintf(app->status_msg, sizeof(app->status_msg),
+                         "Copied selection as CSV to Clipboard Unit %d", app->clip_unit);
             }
             break;
         }
@@ -348,27 +361,113 @@ void as_ui_dispatch_cmd(AsApp *app, int cmd)
             if (as_render_sheet_bitmap(app->wb, app->wb->active_sheet, 1, &px, &iw, &ih)) {
                 as_plat_clip_write_ilbm(px, iw, ih);
                 free(px);
-                as_strlcpy(app->status_msg, "Copied selection image to Amiga Clipboard (ILBM)", sizeof(app->status_msg));
+                snprintf(app->status_msg, sizeof(app->status_msg),
+                         "Copied selection image to Clipboard Unit %d (ILBM)", app->clip_unit);
             }
             break;
         }
+        case AS_CMD_CLIP_UNIT_CYCLE:
+            app->clip_unit = (app->clip_unit + 1) % 10;
+            as_plat_clip_set_unit(app->clip_unit);
+            snprintf(app->status_msg, sizeof(app->status_msg),
+                     "Active Amiga Clipboard Unit: %d", app->clip_unit);
+            break;
+        case AS_CMD_CLIP_HISTORY:
+            if (app->wb->clip_hist_count == 0) {
+                as_strlcpy(app->status_msg, "Clipboard history is empty", sizeof(app->status_msg));
+            } else {
+                app->modal = AS_MODAL_CLIP_HISTORY;
+            }
+            break;
         case AS_CMD_PASTE:
-        case AS_CMD_PASTE_VALUES: {
-            /* Check Amiga Clipboard for ILBM image first if nothing internal, or FTXT text */
+        case AS_CMD_PASTE_VALUES:
+        case AS_CMD_PASTE_FORMULAS:
+        case AS_CMD_PASTE_FORMATS:
+        case AS_CMD_PASTE_TRANSPOSE: {
+            /* If actively editing a cell or text block inline, paste text at cursor */
+            if ((app->editing_cell || app->editing_textblk) && cmd == AS_CMD_PASTE) {
+                char *ctext = as_plat_clip_read_text();
+                if (ctext && ctext[0]) {
+                    size_t ins = strlen(ctext);
+                    if (ins > 4096) ins = 4096;
+                    edit_ensure(app, app->edit_len + ins + 2);
+                    if (app->edit_buf && app->edit_len + ins + 1 < app->edit_cap) {
+                        memmove(app->edit_buf + app->edit_cursor + ins,
+                                app->edit_buf + app->edit_cursor,
+                                app->edit_len - app->edit_cursor + 1);
+                        for (size_t i = 0; i < ins; i++) {
+                            char ch = ctext[i];
+                            if (app->editing_cell && (ch == '\r' || ch == '\n' || ch == '\t')) ch = ' ';
+                            app->edit_buf[app->edit_cursor + i] = ch;
+                        }
+                        app->edit_cursor += ins;
+                        app->edit_len += ins;
+                    }
+                    snprintf(app->status_msg, sizeof(app->status_msg),
+                             "Pasted text into editor (Unit %d)", app->clip_unit);
+                }
+                free(ctext);
+                break;
+            }
+
+            /* Explicit Paste Special modes operate on internal rich cell clipboard */
+            if (cmd != AS_CMD_PASTE) {
+                int pmode = AS_PASTE_VALUES;
+                const char *lbl = "Values";
+                if (cmd == AS_CMD_PASTE_FORMULAS) { pmode = AS_PASTE_FORMULAS; lbl = "Formulas"; }
+                else if (cmd == AS_CMD_PASTE_FORMATS) { pmode = AS_PASTE_FORMATS; lbl = "Formats"; }
+                else if (cmd == AS_CMD_PASTE_TRANSPOSE) { pmode = AS_PASTE_TRANSPOSE; lbl = "Transpose"; }
+                if (app->wb->clip_raws && app->wb->clip_cols > 0 && app->wb->clip_rows > 0) {
+                    as_sheet_paste_special(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, pmode);
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Paste Special (%s) applied", lbl);
+                } else if (cmd == AS_CMD_PASTE_VALUES) {
+                    char *ctext = as_plat_clip_read_text();
+                    if (ctext && ctext[0]) {
+                        as_sheet_paste_delimited(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, ctext);
+                        snprintf(app->status_msg, sizeof(app->status_msg),
+                                 "Pasted delimited text from Unit %d", app->clip_unit);
+                    }
+                    free(ctext);
+                }
+                break;
+            }
+
+            /* Standard Paste: check system clipboard (text or ILBM) vs rich internal clipboard */
             uint32_t *img = NULL; int iw = 0, ih = 0;
             char *ctext = as_plat_clip_read_text();
             if (ctext && ctext[0]) {
-                as_sheet_paste_tsv(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, ctext);
+                /* If internal clipboard has matching single/multi-cell TSV, preserve styles & formula shifting */
+                int use_internal = 0;
+                if (app->wb->clip_raws && app->wb->clip_cols > 0 && app->wb->clip_rows > 0 &&
+                    app->wb->clip_cols * app->wb->clip_rows <= 256) {
+                    /* Quick check: first cell's value/raw appears at start of ctext */
+                    const char *first = (app->wb->clip_vals && app->wb->clip_vals[0]) ? app->wb->clip_vals[0]
+                                        : (app->wb->clip_raws[0] ? app->wb->clip_raws[0] : "");
+                    size_t fl = strlen(first);
+                    if (fl > 0 && strncmp(ctext, first, fl) == 0 &&
+                        (ctext[fl] == '\0' || ctext[fl] == '\t' || ctext[fl] == '\n' || ctext[fl] == '\r')) {
+                        use_internal = 1;
+                    }
+                }
+                if (use_internal) {
+                    as_sheet_paste_special(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, AS_PASTE_ALL);
+                    as_strlcpy(app->status_msg, "Pasted cells (with styles & formula refs)", sizeof(app->status_msg));
+                } else {
+                    as_sheet_paste_delimited(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, ctext);
+                    snprintf(app->status_msg, sizeof(app->status_msg),
+                             "Pasted from Amiga Clipboard Unit %d (FTXT)", app->clip_unit);
+                }
                 free(ctext);
-                as_strlcpy(app->status_msg, "Pasted from Amiga Clipboard (FTXT)", sizeof(app->status_msg));
             } else if (as_plat_clip_read_ilbm(&img, &iw, &ih) && img) {
-                app->selected_obj_id = as_sheet_add_image(sh, img, iw, ih, 80, 40, iw, ih, "CLIP:0");
+                char csrc[24];
+                snprintf(csrc, sizeof(csrc), "CLIP:%d", app->clip_unit);
+                app->selected_obj_id = as_sheet_add_image(sh, img, iw, ih, 80, 40, iw, ih, csrc);
                 free(img);
-                as_strlcpy(app->status_msg, "Pasted graphic from Amiga Clipboard (ILBM)", sizeof(app->status_msg));
+                snprintf(app->status_msg, sizeof(app->status_msg),
+                         "Pasted graphic from Clipboard Unit %d (ILBM)", app->clip_unit);
             } else {
                 free(ctext);
-                as_sheet_paste_internal(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row,
-                                        cmd == AS_CMD_PASTE_VALUES);
+                as_sheet_paste_special(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, AS_PASTE_ALL);
                 as_strlcpy(app->status_msg, "Pasted cells", sizeof(app->status_msg));
             }
             break;
@@ -621,6 +720,27 @@ static void handle_modal_key(AsApp *app, const AsEvent *ev)
         app->need_redraw = 1;
         return;
     }
+    if (app->modal == AS_MODAL_CLIP_HISTORY) {
+        if (ev->key >= '1' && ev->key <= '8') {
+            int idx = ev->key - '1';
+            if (as_wb_clip_history_select(app->wb, idx)) {
+                AsSheet *sh = as_wb_active(app->wb);
+                if (sh) as_sheet_paste_special(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, AS_PASTE_ALL);
+                snprintf(app->status_msg, sizeof(app->status_msg), "Pasted clipboard history slot #%d", idx + 1);
+            }
+            app->modal = AS_MODAL_NONE;
+            app->need_redraw = 1;
+        } else if (ev->key == AS_KEY_RETURN) {
+            if (as_wb_clip_history_select(app->wb, 0)) {
+                AsSheet *sh = as_wb_active(app->wb);
+                if (sh) as_sheet_paste_special(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, AS_PASTE_ALL);
+                as_strlcpy(app->status_msg, "Pasted clipboard history slot #1", sizeof(app->status_msg));
+            }
+            app->modal = AS_MODAL_NONE;
+            app->need_redraw = 1;
+        }
+        return;
+    }
     if (app->modal == AS_MODAL_ABOUT || app->modal == AS_MODAL_HELP || app->modal == AS_MODAL_FONT_PICKER) {
         if (ev->key == AS_KEY_RETURN) { app->modal = AS_MODAL_NONE; app->need_redraw = 1; }
         return;
@@ -700,6 +820,18 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
             } else {
                 app->modal = AS_MODAL_NONE;
             }
+            app->need_redraw = 1;
+        } else if (ev->type == AS_EV_MOUSEDOWN && app->modal == AS_MODAL_CLIP_HISTORY) {
+            int dw = 400, dh = 260;
+            int dx = (app->win_w - dw) / 2, dy = (app->win_h - dh) / 2;
+            if (ev->x >= dx + 12 && ev->x <= dx + dw - 12 && ev->y >= dy + 34 && ev->y < dy + 34 + AS_CLIP_HIST_MAX * 24) {
+                int row = (ev->y - (dy + 34)) / 24;
+                if (row >= 0 && row < app->wb->clip_hist_count && as_wb_clip_history_select(app->wb, row)) {
+                    as_sheet_paste_special(app->wb, app->wb->active_sheet, sh->cur_col, sh->cur_row, AS_PASTE_ALL);
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Pasted clipboard history slot #%d", row + 1);
+                }
+            }
+            app->modal = AS_MODAL_NONE;
             app->need_redraw = 1;
         }
         return;

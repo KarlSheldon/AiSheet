@@ -29,8 +29,9 @@ Uses **`toolbar.library` v47.1** (window-attached menus `WA_WindowMenu` and dock
   - **Intuition / Workbench Fonts**: Native `diskfont.library` / `graphics.library` bitmap font enumeration, ASL Font Requester selection, and offscreen `RastPort` glyph rendering (`topaz.font`, `helvetica.font`, `times.font`, `courier.font`, `xen.font`, etc.).
   - **TrueType (`.ttf`/`.ttc`)**, **OpenType CFF (`.otf`)**, and **Compugraphic Intellifont (`.type`/`.otag` + native `bullet.library` v39+ bridge)** with pure-C99 4×4 anti-aliased scanline rasterizer and 128-slot LRU glyph cache.
   - Bundled open-licensed fonts in `Fonts/`: `LiberationSans.ttf`, `LiberationSerif.ttf`, `Loma.otf`, `SoftTimes.otag`/`.type`.
-- **Amiga Clipboard & Full DataTypes Import/Export**:
-  - **Amiga Clipboard (`iffparse.library` / `clipboard.device` unit 0)**: Copy/Cut writes `FORM FTXT` (tab-delimited cells) and supports copying selection snapshots as `FORM ILBM`; Paste imports `FORM FTXT` into cells or `FORM ILBM` as embedded graphics.
+- **Enhanced Amiga Clipboard & Full DataTypes Import/Export**:
+  - **Multi-Unit Amiga Clipboard (`iffparse.library` / `clipboard.device` units 0–9)**: Cycle active clipboard units (`Edit -> Cycle Clipboard Unit`), copy as `FORM FTXT` (TSV), RFC 4180 **CSV**, or `FORM ILBM` selection snapshots; smart Paste with auto-detected TSV/CSV parsing, inline cell/textblock editor paste, and direct `iffparse.library` `FORM ILBM` fallback decoding.
+  - **Paste Special & 8-Slot Clipboard History**: Paste All (with `$`-preserving relative formula shifting & styles), Values Only, Formulas Only, Formats Only, and Paste Transpose, plus an 8-slot Clipboard History picker (`Edit -> Clipboard History...`).
   - **Amiga DataTypes (`datatypes.library` v39+)**: Import any installed Picture DataType (`GID_PICTURE` via `PDTM_READPIXELARRAY`) as an embedded graphic, import Text DataTypes (`GID_TEXT`) into cells, and export sheet/selection snapshots as IFF `FORM ILBM` or `FORM FTXT`.
 - **Wide Format Save & Load Support + PDF Export**:
   - **Native**: Big-endian Amiga IFF **`FORM ASHT`** (`.asht`) Save & Load (all sheets, formulas, styles, column/row sizes, embedded graphics, editable text blocks, and charts).

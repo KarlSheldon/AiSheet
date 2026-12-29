@@ -974,10 +974,15 @@ void as_render(AsApp *app)
 
         AsCell *ac = as_sheet_get(sh, sh->cur_col, sh->cur_row);
         int fid = (ac && ac->style.font_id > 0) ? ac->style.font_id : app->default_font_id;
-        char right_st[128];
+        char right_st[144];
         const char *fm = (app->fit_mode == 1) ? "FW " : (app->fit_mode == 2 ? "FP " : "");
-        snprintf(right_st, sizeof(right_st), "%s | %s%d%% | %ddpi",
-                 as_fonts_name(fid), fm, sx_pct, app->dpi_x);
+        if (app->clip_unit > 0) {
+            snprintf(right_st, sizeof(right_st), "Clip:U%d | %s | %s%d%% | %ddpi",
+                     app->clip_unit, as_fonts_name(fid), fm, sx_pct, app->dpi_x);
+        } else {
+            snprintf(right_st, sizeof(right_st), "%s | %s%d%% | %ddpi",
+                     as_fonts_name(fid), fm, sx_pct, app->dpi_x);
+        }
         int rw = (int)strlen(right_st) * 7 + 12;
         cv_bevel(&cv, cv.w - rw - 4, status_y + 2, rw, 18, 0xFFD0D6DEU, 1);
         cv_draw_ui_text(&cv, cv.w - rw + 2, status_y + 7, right_st, 0xFF102850U, 0);
@@ -986,7 +991,8 @@ void as_render(AsApp *app)
     /* 7. Modal Dialog Overlay */
     if (app->modal != AS_MODAL_NONE) {
         int dw = 400, dh = 180;
-        if (app->modal == AS_MODAL_FONT_PICKER || app->modal == AS_MODAL_HELP) dh = 260;
+        if (app->modal == AS_MODAL_FONT_PICKER || app->modal == AS_MODAL_HELP ||
+            app->modal == AS_MODAL_CLIP_HISTORY) dh = 260;
         int dx = (cv.w - dw) / 2, dy = (cv.h - dh) / 2;
         cv_fill(&cv, dx + 4, dy + 4, dw, dh, 0xFF303840U);
         cv_bevel(&cv, dx, dy, dw, dh, 0xFFD4DAE2U, 0);
@@ -1026,6 +1032,18 @@ void as_render(AsApp *app)
                 cv_draw_ui_text(&cv, dx + 18, ry + 5, flbl, 0xFF101820U, cur);
             }
             cv_draw_ui_text(&cv, dx + 14, dy + dh - 20, "Click font to apply | Esc to close", 0xFF1A4B8CU, 0);
+        } else if (app->modal == AS_MODAL_CLIP_HISTORY) {
+            char hdr[64];
+            snprintf(hdr, sizeof(hdr), "Clipboard History (Active Unit %d)", app->clip_unit);
+            cv_draw_ui_text(&cv, dx + 10, dy + 9, hdr, 0xFFFFFFFFU, 1);
+            for (int i = 0; i < app->wb->clip_hist_count && i < AS_CLIP_HIST_MAX; i++) {
+                int ry = dy + 34 + i * 24;
+                cv_bevel(&cv, dx + 12, ry, dw - 24, 21, (i == 0) ? 0xFFDCEBFFU : 0xFFFFFFFFU, 1);
+                char clbl[96];
+                snprintf(clbl, sizeof(clbl), "[%d] %.46s", i + 1, app->wb->clip_hist[i].label);
+                cv_draw_ui_text(&cv, dx + 18, ry + 6, clbl, 0xFF101820U, i == 0);
+            }
+            cv_draw_ui_text(&cv, dx + 14, dy + dh - 20, "Click or press 1-8 to recall & paste | Esc to close", 0xFF1A4B8CU, 0);
         } else {
             const char *title = (app->modal == AS_MODAL_FIND) ? "Find Text / Value" :
                                 (app->modal == AS_MODAL_GOTO ? "Go To Cell (e.g. C12)" : "Rename Active Sheet");

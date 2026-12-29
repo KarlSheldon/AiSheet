@@ -212,13 +212,28 @@ static void sheet_destroy(AsSheet *sh)
 
 /* ==================== Workbook Lifecycle ==================== */
 
+static void clip_slot_free(AsClipSlot *sl)
+{
+    if (!sl) return;
+    size_t n = (size_t)sl->cols * (size_t)sl->rows;
+    if (sl->raws) { for (size_t i = 0; i < n; i++) free(sl->raws[i]); free(sl->raws); sl->raws = NULL; }
+    if (sl->vals) { for (size_t i = 0; i < n; i++) free(sl->vals[i]); free(sl->vals); sl->vals = NULL; }
+    free(sl->styles); sl->styles = NULL;
+    sl->cols = sl->rows = 0;
+}
+
 static void wb_free_clip(AsWorkbook *wb)
 {
+    size_t n = (size_t)wb->clip_cols * (size_t)wb->clip_rows;
     if (wb->clip_raws) {
-        size_t n = (size_t)wb->clip_cols * (size_t)wb->clip_rows;
         for (size_t i = 0; i < n; i++) free(wb->clip_raws[i]);
         free(wb->clip_raws);
         wb->clip_raws = NULL;
+    }
+    if (wb->clip_vals) {
+        for (size_t i = 0; i < n; i++) free(wb->clip_vals[i]);
+        free(wb->clip_vals);
+        wb->clip_vals = NULL;
     }
     free(wb->clip_styles);
     wb->clip_styles = NULL;
@@ -262,6 +277,8 @@ void as_wb_destroy(AsWorkbook *wb)
     }
     wb_clear_undo(wb);
     wb_free_clip(wb);
+    for (int i = 0; i < wb->clip_hist_count; i++) clip_slot_free(&wb->clip_hist[i]);
+    wb->clip_hist_count = 0;
     free(wb);
 }
 
@@ -922,7 +939,71 @@ void as_sheet_sort_selection(AsWorkbook *wb, int sheet_idx, int ascending)
     free(rows);
 }
 
-/* ==================== Copy / Paste (Internal & TSV) ==================== */
+/* ==================== Enhanced Copy / Paste & 8-Slot History ==================== */
+
+static void wb_push_clip_history(AsWorkbook *wb, uint32_t c0, uint32_t r0, uint32_t nc, uint32_t nr)
+{
+    size_t n = (size_t)nc * (size_t)nr;
+    if (n == 0 || n > 4096) return;
+
+    /* Shift history down (index 0 = most recent) */
+    if (wb->clip_hist_count >= AS_CLIP_HIST_MAX) {
+        clip_slot_free(&wb->clip_hist[AS_CLIP_HIST_MAX - 1]);
+        wb->clip_hist_count = AS_CLIP_HIST_MAX - 1;
+    }
+    if (wb->clip_hist_count > 0) {
+        memmove(&wb->clip_hist[1], &wb->clip_hist[0],
+                sizeof(AsClipSlot) * (size_t)wb->clip_hist_count);
+    }
+    AsClipSlot *sl = &wb->clip_hist[0];
+    memset(sl, 0, sizeof(*sl));
+    sl->src_c0 = c0; sl->src_r0 = r0;
+    sl->cols = nc; sl->rows = nr;
+    sl->raws = (char **)calloc(n, sizeof(char *));
+    sl->vals = (char **)calloc(n, sizeof(char *));
+    sl->styles = (AsCellStyle *)calloc(n, sizeof(AsCellStyle));
+    if (!sl->raws || !sl->vals || !sl->styles) {
+        clip_slot_free(sl);
+        return;
+    }
+    for (size_t i = 0; i < n; i++) {
+        sl->raws[i] = wb->clip_raws[i] ? as_strdup(wb->clip_raws[i]) : NULL;
+        sl->vals[i] = wb->clip_vals[i] ? as_strdup(wb->clip_vals[i]) : NULL;
+        sl->styles[i] = wb->clip_styles[i];
+    }
+    char n0[16], n1[16];
+    as_col_to_name(c0, n0, sizeof(n0));
+    as_col_to_name(c0 + nc - 1U, n1, sizeof(n1));
+    const char *pv = (sl->vals[0] && sl->vals[0][0]) ? sl->vals[0] : "(empty)";
+    snprintf(sl->label, sizeof(sl->label), "%s%u:%s%u (%ux%u) %.22s",
+             n0, (unsigned)(r0 + 1U), n1, (unsigned)(r0 + nr),
+             (unsigned)nr, (unsigned)nc, pv);
+    wb->clip_hist_count++;
+}
+
+int as_wb_clip_history_select(AsWorkbook *wb, int hist_idx)
+{
+    if (!wb || hist_idx < 0 || hist_idx >= wb->clip_hist_count) return 0;
+    AsClipSlot *sl = &wb->clip_hist[hist_idx];
+    size_t n = (size_t)sl->cols * (size_t)sl->rows;
+    if (n == 0) return 0;
+
+    wb_free_clip(wb);
+    wb->clip_src_c0 = sl->src_c0;
+    wb->clip_src_r0 = sl->src_r0;
+    wb->clip_cols = sl->cols;
+    wb->clip_rows = sl->rows;
+    wb->clip_raws = (char **)calloc(n, sizeof(char *));
+    wb->clip_vals = (char **)calloc(n, sizeof(char *));
+    wb->clip_styles = (AsCellStyle *)calloc(n, sizeof(AsCellStyle));
+    if (!wb->clip_raws || !wb->clip_vals || !wb->clip_styles) { wb_free_clip(wb); return 0; }
+    for (size_t i = 0; i < n; i++) {
+        wb->clip_raws[i] = sl->raws[i] ? as_strdup(sl->raws[i]) : NULL;
+        wb->clip_vals[i] = sl->vals[i] ? as_strdup(sl->vals[i]) : NULL;
+        wb->clip_styles[i] = sl->styles[i];
+    }
+    return 1;
+}
 
 void as_sheet_copy_selection(AsWorkbook *wb, int sheet_idx, char **tsv_out)
 {
@@ -936,11 +1017,14 @@ void as_sheet_copy_selection(AsWorkbook *wb, int sheet_idx, char **tsv_out)
     if ((uint64_t)nc * nr > 65536ULL) return;
 
     wb_free_clip(wb);
+    wb->clip_src_c0 = c0;
+    wb->clip_src_r0 = r0;
     wb->clip_cols = nc;
     wb->clip_rows = nr;
     wb->clip_raws = (char **)calloc((size_t)nc * nr, sizeof(char *));
+    wb->clip_vals = (char **)calloc((size_t)nc * nr, sizeof(char *));
     wb->clip_styles = (AsCellStyle *)calloc((size_t)nc * nr, sizeof(AsCellStyle));
-    if (!wb->clip_raws || !wb->clip_styles) { wb_free_clip(wb); return; }
+    if (!wb->clip_raws || !wb->clip_vals || !wb->clip_styles) { wb_free_clip(wb); return; }
 
     size_t tsv_cap = 256, tsv_len = 0;
     char *tsv = tsv_out ? (char *)malloc(tsv_cap) : NULL;
@@ -950,15 +1034,21 @@ void as_sheet_copy_selection(AsWorkbook *wb, int sheet_idx, char **tsv_out)
         for (uint32_t c = 0; c < nc; c++) {
             size_t idx = (size_t)r * nc + c;
             AsCell *cell = as_sheet_get(sh, c0 + c, r0 + r);
+            char fmt[512];
+            as_sheet_format_cell(wb, cell, fmt, sizeof(fmt));
             if (cell) {
                 wb->clip_raws[idx] = cell->raw ? as_strdup(cell->raw) : NULL;
+                if (cell->type == AS_CELL_NUMBER || (cell->type == AS_CELL_FORMULA && !cell->is_str_res && cell->err == AS_ERR_NONE)) {
+                    char nv[64]; snprintf(nv, sizeof(nv), "%.12g", cell->num_val);
+                    wb->clip_vals[idx] = as_strdup(nv);
+                } else {
+                    wb->clip_vals[idx] = fmt[0] ? as_strdup(fmt) : NULL;
+                }
                 wb->clip_styles[idx] = cell->style;
             } else {
                 wb->clip_styles[idx] = as_default_style();
             }
             if (tsv) {
-                char fmt[512];
-                as_sheet_format_cell(wb, cell, fmt, sizeof(fmt));
                 size_t fl = strlen(fmt);
                 while (tsv_len + fl + 4 >= tsv_cap) {
                     tsv_cap *= 2;
@@ -976,30 +1066,99 @@ void as_sheet_copy_selection(AsWorkbook *wb, int sheet_idx, char **tsv_out)
             }
         }
     }
+    wb_push_clip_history(wb, c0, r0, nc, nr);
     if (tsv_out) *tsv_out = tsv;
 }
 
-void as_sheet_paste_internal(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, int values_only)
+void as_sheet_copy_csv(AsWorkbook *wb, int sheet_idx, char **csv_out)
+{
+    if (csv_out) *csv_out = NULL;
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !csv_out) return;
+    AsSheet *sh = wb->sheets[sheet_idx];
+    uint32_t c0, r0, c1, r1;
+    as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+    size_t cap = 256, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) return;
+    out[0] = '\0';
+    for (uint32_t r = r0; r <= r1; r++) {
+        for (uint32_t c = c0; c <= c1; c++) {
+            char fmt[512];
+            as_sheet_format_cell(wb, as_sheet_get(sh, c, r), fmt, sizeof(fmt));
+            int need_q = (strchr(fmt, ',') != NULL || strchr(fmt, '"') != NULL || strchr(fmt, '\n') != NULL);
+            size_t fl = strlen(fmt);
+            while (len + fl * 2 + 8 >= cap) {
+                cap *= 2;
+                char *no = (char *)realloc(out, cap);
+                if (!no) { free(out); return; }
+                out = no;
+            }
+            if (need_q) out[len++] = '"';
+            for (size_t i = 0; i < fl; i++) {
+                if (fmt[i] == '"' && need_q) out[len++] = '"';
+                out[len++] = fmt[i];
+            }
+            if (need_q) out[len++] = '"';
+            if (c < c1) out[len++] = ',';
+            else if (r < r1) out[len++] = '\n';
+            out[len] = '\0';
+        }
+    }
+    *csv_out = out;
+}
+
+void as_sheet_paste_special(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, int paste_mode)
 {
     if (!wb || !wb->clip_raws || wb->clip_cols == 0 || wb->clip_rows == 0) return;
     int saved_auto = wb->auto_calc;
     wb->auto_calc = 0;
+    int dcol = (int)dst_c - (int)wb->clip_src_c0;
+    int drow = (int)dst_r - (int)wb->clip_src_r0;
+
     for (uint32_t r = 0; r < wb->clip_rows; r++) {
         for (uint32_t c = 0; c < wb->clip_cols; c++) {
             size_t idx = (size_t)r * wb->clip_cols + c;
+            uint32_t tc = (paste_mode == AS_PASTE_TRANSPOSE) ? (dst_c + r) : (dst_c + c);
+            uint32_t tr = (paste_mode == AS_PASTE_TRANSPOSE) ? (dst_r + c) : (dst_r + r);
+            if (tc >= AS_MAX_COLS || tr >= AS_MAX_ROWS) continue;
+
+            if (paste_mode == AS_PASTE_FORMATS) {
+                as_sheet_set_style(wb, sheet_idx, tc, tr, &wb->clip_styles[idx]);
+                continue;
+            }
+            if (paste_mode == AS_PASTE_VALUES) {
+                const char *val = (wb->clip_vals && wb->clip_vals[idx]) ? wb->clip_vals[idx] : NULL;
+                if (val && val[0]) as_sheet_set_cell(wb, sheet_idx, tc, tr, val, 1);
+                else as_sheet_clear_cell(wb, sheet_idx, tc, tr, 1);
+                continue;
+            }
+
             const char *raw = wb->clip_raws[idx];
             if (raw && raw[0]) {
-                as_sheet_set_cell(wb, sheet_idx, dst_c + c, dst_r + r, raw, 1);
-                if (!values_only) {
-                    as_sheet_set_style(wb, sheet_idx, dst_c + c, dst_r + r, &wb->clip_styles[idx]);
+                int is_formula = (raw[0] == '=' || raw[0] == '@' ||
+                                  (raw[0] == '+' && (isalpha((unsigned char)raw[1]) || raw[1] == '@' || raw[1] == '(' || raw[1] == '$')));
+                if (is_formula && paste_mode != AS_PASTE_TRANSPOSE && (dcol != 0 || drow != 0)) {
+                    char shifted[1024];
+                    as_formula_shift_refs(raw, dcol, drow, shifted, sizeof(shifted));
+                    as_sheet_set_cell(wb, sheet_idx, tc, tr, shifted, 1);
+                } else {
+                    as_sheet_set_cell(wb, sheet_idx, tc, tr, raw, 1);
+                }
+                if (paste_mode == AS_PASTE_ALL || paste_mode == AS_PASTE_TRANSPOSE) {
+                    as_sheet_set_style(wb, sheet_idx, tc, tr, &wb->clip_styles[idx]);
                 }
             } else {
-                as_sheet_clear_cell(wb, sheet_idx, dst_c + c, dst_r + r, 1);
+                as_sheet_clear_cell(wb, sheet_idx, tc, tr, 1);
             }
         }
     }
     wb->auto_calc = saved_auto;
     if (wb->auto_calc) as_wb_recalc(wb);
+}
+
+void as_sheet_paste_internal(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, int values_only)
+{
+    as_sheet_paste_special(wb, sheet_idx, dst_c, dst_r, values_only ? AS_PASTE_VALUES : AS_PASTE_ALL);
 }
 
 void as_sheet_paste_tsv(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, const char *tsv)
@@ -1037,6 +1196,55 @@ void as_sheet_paste_tsv(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t 
         buf[len] = '\0';
         as_sheet_set_cell(wb, sheet_idx, c, r, buf, 1);
     }
+    free(buf);
+    wb->auto_calc = saved_auto;
+    if (wb->auto_calc) as_wb_recalc(wb);
+}
+
+/* Auto-detect TSV vs RFC 4180 CSV when pasting external text from Amiga Clipboard */
+void as_sheet_paste_delimited(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, const char *text)
+{
+    if (!wb || !text || !*text) return;
+    if (strchr(text, '\t') != NULL || strchr(text, ',') == NULL) {
+        as_sheet_paste_tsv(wb, sheet_idx, dst_c, dst_r, text);
+        return;
+    }
+    /* Parse RFC 4180 CSV into grid */
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    uint32_t r = dst_r, c = dst_c;
+    size_t cap = 256, len = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { wb->auto_calc = saved_auto; return; }
+    int in_q = 0;
+    for (const char *p = text; *p; p++) {
+        if (in_q) {
+            if (*p == '"') {
+                if (p[1] == '"') {
+                    if (len + 2 >= cap) { cap *= 2; char *nb = (char *)realloc(buf, cap); if (nb) buf = nb; }
+                    if (len + 1 < cap) buf[len++] = '"';
+                    p++;
+                } else in_q = 0;
+            } else {
+                if (len + 2 >= cap) { cap *= 2; char *nb = (char *)realloc(buf, cap); if (nb) buf = nb; }
+                if (len + 1 < cap) buf[len++] = *p;
+            }
+        } else {
+            if (*p == '"' && len == 0) { in_q = 1; }
+            else if (*p == '\r') continue;
+            else if (*p == ',' || *p == '\n') {
+                buf[len] = '\0';
+                if (len > 0) as_sheet_set_cell(wb, sheet_idx, c, r, buf, 1);
+                len = 0;
+                if (*p == ',') c++;
+                else { r++; c = dst_c; }
+            } else {
+                if (len + 2 >= cap) { cap *= 2; char *nb = (char *)realloc(buf, cap); if (nb) buf = nb; }
+                if (len + 1 < cap) buf[len++] = *p;
+            }
+        }
+    }
+    if (len > 0) { buf[len] = '\0'; as_sheet_set_cell(wb, sheet_idx, c, r, buf, 1); }
     free(buf);
     wb->auto_calc = saved_auto;
     if (wb->auto_calc) as_wb_recalc(wb);
