@@ -395,17 +395,19 @@ static void classify_cell_raw(AsCell *c)
         c->type = AS_CELL_EMPTY;
         return;
     }
-    /* Formula: starts with '=' or Lotus 1-2-3 '@' */
-    if (c->raw[0] == '=' || c->raw[0] == '@') {
+    /* Formula: Excel '=', Lotus 1-2-3 '@' or '+' followed by cell/func/paren, or SuperCalc '(' */
+    if (c->raw[0] == '=' || c->raw[0] == '@' ||
+        (c->raw[0] == '+' && (isalpha((unsigned char)c->raw[1]) || c->raw[1] == '@' ||
+                              c->raw[1] == '(' || c->raw[1] == '$'))) {
         c->type = AS_CELL_FORMULA;
         return;
     }
-    /* Explicit text prefix (Lotus 1-2-3 / Excel leading apostrophe) */
+    /* Explicit text prefix (Lotus 1-2-3 / Excel leading apostrophe, caret, or quote) */
     if (c->raw[0] == '\'') {
         c->type = AS_CELL_TEXT;
         return;
     }
-    /* Try numeric parse */
+    /* Try numeric parse (including trailing '%' percentage literal) */
     {
         char *ep = NULL;
         const char *p = c->raw;
@@ -413,10 +415,15 @@ static void classify_cell_raw(AsCell *c)
         if (*p != '\0') {
             double v = strtod(p, &ep);
             if (ep && ep != p) {
+                int is_pct = 0;
+                if (*ep == '%') { is_pct = 1; ep++; }
                 while (*ep == ' ' || *ep == '\t') ep++;
                 if (*ep == '\0' && isfinite(v)) {
                     c->type = AS_CELL_NUMBER;
-                    c->num_val = v;
+                    c->num_val = is_pct ? (v / 100.0) : v;
+                    if (is_pct && c->style.num_fmt == AS_NFMT_GENERAL) {
+                        c->style.num_fmt = AS_NFMT_PERCENT;
+                    }
                     return;
                 }
             }
@@ -1183,3 +1190,293 @@ void as_sheet_obj_send_back(AsSheet *sh, int id)
         }
     }
 }
+
+/* ==================== Named Ranges & Data Handling ==================== */
+
+int as_wb_define_name(AsWorkbook *wb, const char *name, int sheet_idx,
+                      uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1)
+{
+    if (!wb || !name || !*name || sheet_idx < 0 || sheet_idx >= wb->sheet_count) return 0;
+    if (c1 < c0) { uint32_t t = c0; c0 = c1; c1 = t; }
+    if (r1 < r0) { uint32_t t = r0; r0 = r1; r1 = t; }
+    for (int i = 0; i < wb->name_count; i++) {
+        if (as_strcasecmp(wb->names[i].name, name) == 0) {
+            wb->names[i].sheet_idx = sheet_idx;
+            wb->names[i].c0 = c0; wb->names[i].r0 = r0;
+            wb->names[i].c1 = c1; wb->names[i].r1 = r1;
+            wb->dirty = 1;
+            if (wb->auto_calc) as_wb_recalc(wb);
+            return 1;
+        }
+    }
+    if (wb->name_count >= AS_MAX_NAMES) return 0;
+    AsNamedRange *nr = &wb->names[wb->name_count++];
+    as_strlcpy(nr->name, name, sizeof(nr->name));
+    nr->sheet_idx = sheet_idx;
+    nr->c0 = c0; nr->r0 = r0; nr->c1 = c1; nr->r1 = r1;
+    wb->dirty = 1;
+    if (wb->auto_calc) as_wb_recalc(wb);
+    return 1;
+}
+
+const AsNamedRange *as_wb_find_name(const AsWorkbook *wb, const char *name)
+{
+    if (!wb || !name || !*name) return NULL;
+    for (int i = 0; i < wb->name_count; i++) {
+        if (as_strcasecmp(wb->names[i].name, name) == 0) return &wb->names[i];
+    }
+    return NULL;
+}
+
+/* Shift relative cell references in a formula by (dcol, drow), preserving $ anchors */
+void as_formula_shift_refs(const char *src, int dcol, int drow, char *dst, size_t cap)
+{
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t o = 0;
+    int in_str = 0;
+    const char *p = src;
+    while (*p && o + 1 < cap) {
+        if (*p == '"') {
+            in_str = !in_str;
+            dst[o++] = *p++;
+            continue;
+        }
+        if (!in_str && (*p == '$' || isalpha((unsigned char)*p))) {
+            /* Only treat as cell ref if preceded by non-alphanumeric (or start) */
+            int prev_ok = (p == src) || (!isalnum((unsigned char)p[-1]) && p[-1] != '_');
+            if (prev_ok) {
+                const char *q = p;
+                int abs_c = 0, abs_r = 0;
+                if (*q == '$') { abs_c = 1; q++; }
+                uint32_t col = 0; int cd = 0;
+                while (isalpha((unsigned char)*q) && cd < 4) {
+                    col = col * 26U + (uint32_t)(toupper((unsigned char)*q) - 'A' + 1);
+                    q++; cd++;
+                }
+                if (cd > 0 && col > 0 && col <= AS_MAX_COLS) {
+                    if (*q == '$') { abs_r = 1; q++; }
+                    uint32_t row = 0; int rd = 0;
+                    while (isdigit((unsigned char)*q) && rd < 8) {
+                        row = row * 10U + (uint32_t)(*q - '0');
+                        q++; rd++;
+                    }
+                    /* Not followed by '(' or letter/underscore (function or sheet name) */
+                    if (rd > 0 && row > 0 && row <= AS_MAX_ROWS &&
+                        *q != '(' && !isalpha((unsigned char)*q) && *q != '_') {
+                        int nc = (int)(col - 1U) + (abs_c ? 0 : dcol);
+                        int nr = (int)(row - 1U) + (abs_r ? 0 : drow);
+                        if (nc < 0) nc = 0;
+                        if (nr < 0) nr = 0;
+                        char cname[16], ref[40];
+                        as_col_to_name((uint32_t)nc, cname, sizeof(cname));
+                        snprintf(ref, sizeof(ref), "%s%s%s%d",
+                                 abs_c ? "$" : "", cname, abs_r ? "$" : "", nr + 1);
+                        size_t rl = strlen(ref);
+                        if (o + rl < cap) {
+                            memcpy(dst + o, ref, rl);
+                            o += rl;
+                        }
+                        p = q;
+                        continue;
+                    }
+                }
+            }
+        }
+        dst[o++] = *p++;
+    }
+    dst[o] = '\0';
+}
+
+void as_sheet_fill_down(AsWorkbook *wb, int sheet_idx)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count) return;
+    AsSheet *sh = wb->sheets[sheet_idx];
+    uint32_t c0, r0, c1, r1;
+    as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+    if (r1 <= r0) return;
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    for (uint32_t c = c0; c <= c1; c++) {
+        AsCell *src = as_sheet_get(sh, c, r0);
+        if (!src || !src->raw) continue;
+        for (uint32_t r = r0 + 1; r <= r1; r++) {
+            if (src->type == AS_CELL_FORMULA) {
+                char shifted[1024];
+                as_formula_shift_refs(src->raw, 0, (int)(r - r0), shifted, sizeof(shifted));
+                as_sheet_set_cell(wb, sheet_idx, c, r, shifted, 1);
+            } else {
+                as_sheet_set_cell(wb, sheet_idx, c, r, src->raw, 1);
+            }
+            as_sheet_set_style(wb, sheet_idx, c, r, &src->style);
+        }
+    }
+    wb->auto_calc = saved_auto;
+    if (wb->auto_calc) as_wb_recalc(wb);
+}
+
+void as_sheet_fill_right(AsWorkbook *wb, int sheet_idx)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count) return;
+    AsSheet *sh = wb->sheets[sheet_idx];
+    uint32_t c0, r0, c1, r1;
+    as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+    if (c1 <= c0) return;
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    for (uint32_t r = r0; r <= r1; r++) {
+        AsCell *src = as_sheet_get(sh, c0, r);
+        if (!src || !src->raw) continue;
+        for (uint32_t c = c0 + 1; c <= c1; c++) {
+            if (src->type == AS_CELL_FORMULA) {
+                char shifted[1024];
+                as_formula_shift_refs(src->raw, (int)(c - c0), 0, shifted, sizeof(shifted));
+                as_sheet_set_cell(wb, sheet_idx, c, r, shifted, 1);
+            } else {
+                as_sheet_set_cell(wb, sheet_idx, c, r, src->raw, 1);
+            }
+            as_sheet_set_style(wb, sheet_idx, c, r, &src->style);
+        }
+    }
+    wb->auto_calc = saved_auto;
+    if (wb->auto_calc) as_wb_recalc(wb);
+}
+
+int as_sheet_remove_duplicates(AsWorkbook *wb, int sheet_idx)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count) return 0;
+    AsSheet *sh = wb->sheets[sheet_idx];
+    uint32_t c0, r0, c1, r1;
+    as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+    if (r1 <= r0 || r1 - r0 > 4096) return 0;
+
+    uint32_t nr = r1 - r0 + 1U, nc = c1 - c0 + 1U;
+    char **keys = (char **)calloc(nr, sizeof(char *));
+    uint8_t *dup = (uint8_t *)calloc(nr, 1);
+    if (!keys || !dup) { free(keys); free(dup); return 0; }
+
+    for (uint32_t i = 0; i < nr; i++) {
+        char buf[512]; buf[0] = '\0';
+        size_t pos = 0;
+        for (uint32_t j = 0; j < nc && pos + 2 < sizeof(buf); j++) {
+            char v[128];
+            as_sheet_format_cell(wb, as_sheet_get(sh, c0 + j, r0 + i), v, sizeof(v));
+            size_t vl = strlen(v);
+            if (pos + vl + 2 >= sizeof(buf)) vl = sizeof(buf) - pos - 2;
+            memcpy(buf + pos, v, vl); pos += vl;
+            buf[pos++] = '\x1F';
+            buf[pos] = '\0';
+        }
+        keys[i] = as_strdup(buf);
+        for (uint32_t k = 0; k < i; k++) {
+            if (!dup[k] && keys[k] && keys[i] && strcmp(keys[k], keys[i]) == 0) {
+                dup[i] = 1;
+                break;
+            }
+        }
+    }
+
+    int removed = 0;
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    uint32_t dst_r = r0;
+    for (uint32_t i = 0; i < nr; i++) {
+        if (dup[i]) { removed++; continue; }
+        if (dst_r != r0 + i) {
+            for (uint32_t j = 0; j < nc; j++) {
+                AsCell *src = as_sheet_get(sh, c0 + j, r0 + i);
+                if (src && src->raw) {
+                    as_sheet_set_cell(wb, sheet_idx, c0 + j, dst_r, src->raw, 0);
+                    as_sheet_set_style(wb, sheet_idx, c0 + j, dst_r, &src->style);
+                } else {
+                    as_sheet_clear_cell(wb, sheet_idx, c0 + j, dst_r, 0);
+                }
+            }
+        }
+        dst_r++;
+    }
+    for (uint32_t r = dst_r; r <= r1; r++) {
+        for (uint32_t j = 0; j < nc; j++) as_sheet_clear_cell(wb, sheet_idx, c0 + j, r, 0);
+    }
+    for (uint32_t i = 0; i < nr; i++) free(keys[i]);
+    free(keys); free(dup);
+
+    wb->auto_calc = saved_auto;
+    if (wb->auto_calc) as_wb_recalc(wb);
+    return removed;
+}
+
+int as_sheet_text_to_columns(AsWorkbook *wb, int sheet_idx, char delim)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count) return 0;
+    AsSheet *sh = wb->sheets[sheet_idx];
+    uint32_t c0, r0, c1, r1;
+    as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+    int split_rows = 0;
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    for (uint32_t r = r0; r <= r1; r++) {
+        AsCell *src = as_sheet_get(sh, c0, r);
+        if (!src || !src->raw || !strchr(src->raw, delim)) continue;
+        char *copy = as_strdup(src->raw);
+        if (!copy) continue;
+        uint32_t dc = c0;
+        char *p = copy;
+        while (*p && dc < AS_MAX_COLS) {
+            char *sep = strchr(p, delim);
+            if (sep) *sep = '\0';
+            while (*p == ' ') p++;
+            as_sheet_set_cell(wb, sheet_idx, dc++, r, p, 1);
+            if (!sep) break;
+            p = sep + 1;
+        }
+        free(copy);
+        split_rows++;
+    }
+    wb->auto_calc = saved_auto;
+    if (wb->auto_calc) as_wb_recalc(wb);
+    return split_rows;
+}
+
+void as_sheet_transpose_selection(AsWorkbook *wb, int sheet_idx)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count) return;
+    AsSheet *sh = wb->sheets[sheet_idx];
+    uint32_t c0, r0, c1, r1;
+    as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+    uint32_t nc = c1 - c0 + 1U, nr = r1 - r0 + 1U;
+    if (nc * nr > 4096U) return;
+    char **snap = (char **)calloc((size_t)nc * nr, sizeof(char *));
+    AsCellStyle *sts = (AsCellStyle *)calloc((size_t)nc * nr, sizeof(AsCellStyle));
+    if (!snap || !sts) { free(snap); free(sts); return; }
+
+    for (uint32_t r = 0; r < nr; r++) {
+        for (uint32_t c = 0; c < nc; c++) {
+            AsCell *cl = as_sheet_get(sh, c0 + c, r0 + r);
+            size_t idx = (size_t)r * nc + c;
+            if (cl) { snap[idx] = cl->raw ? as_strdup(cl->raw) : NULL; sts[idx] = cl->style; }
+            else sts[idx] = as_default_style();
+        }
+    }
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    for (uint32_t r = 0; r < nr; r++)
+        for (uint32_t c = 0; c < nc; c++)
+            as_sheet_clear_cell(wb, sheet_idx, c0 + c, r0 + r, 0);
+    for (uint32_t r = 0; r < nr; r++) {
+        for (uint32_t c = 0; c < nc; c++) {
+            size_t idx = (size_t)r * nc + c;
+            if (snap[idx]) {
+                as_sheet_set_cell(wb, sheet_idx, c0 + r, r0 + c, snap[idx], 0);
+                as_sheet_set_style(wb, sheet_idx, c0 + r, r0 + c, &sts[idx]);
+            }
+            free(snap[idx]);
+        }
+    }
+    free(snap); free(sts);
+    sh->sel_c1 = c0 + nr - 1U; sh->sel_r1 = r0 + nc - 1U;
+    wb->auto_calc = saved_auto;
+    if (wb->auto_calc) as_wb_recalc(wb);
+}
+

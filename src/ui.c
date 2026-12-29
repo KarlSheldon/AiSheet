@@ -474,6 +474,28 @@ void as_ui_dispatch_cmd(AsApp *app, int cmd)
         }
         case AS_CMD_SORT_ASC:  as_sheet_sort_selection(app->wb, app->wb->active_sheet, 1); break;
         case AS_CMD_SORT_DESC: as_sheet_sort_selection(app->wb, app->wb->active_sheet, 0); break;
+        case AS_CMD_FILL_DOWN:
+            as_sheet_fill_down(app->wb, app->wb->active_sheet);
+            as_strlcpy(app->status_msg, "Filled down selection (relative refs shifted)", sizeof(app->status_msg));
+            break;
+        case AS_CMD_FILL_RIGHT:
+            as_sheet_fill_right(app->wb, app->wb->active_sheet);
+            as_strlcpy(app->status_msg, "Filled right selection (relative refs shifted)", sizeof(app->status_msg));
+            break;
+        case AS_CMD_REMOVE_DUPES: {
+            int rem = as_sheet_remove_duplicates(app->wb, app->wb->active_sheet);
+            snprintf(app->status_msg, sizeof(app->status_msg), "Removed %d duplicate row(s)", rem);
+            break;
+        }
+        case AS_CMD_TEXT_TO_COLS: {
+            int sp = as_sheet_text_to_columns(app->wb, app->wb->active_sheet, ',');
+            snprintf(app->status_msg, sizeof(app->status_msg), "Split %d row(s) to columns", sp);
+            break;
+        }
+        case AS_CMD_TRANSPOSE:
+            as_sheet_transpose_selection(app->wb, app->wb->active_sheet);
+            as_strlcpy(app->status_msg, "Transposed selection", sizeof(app->status_msg));
+            break;
 
         case AS_CMD_INS_TEXTBLOCK:
             app->selected_obj_id = as_sheet_add_textblock(sh, "Editable Text Block\nDouble-click or press F2 to edit.", 120, 60, 240, 84);

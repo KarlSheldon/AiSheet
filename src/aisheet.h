@@ -48,7 +48,8 @@ typedef enum {
     AS_ERR_VALUE  = 4,
     AS_ERR_CIRC   = 5,
     AS_ERR_SYNTAX = 6,
-    AS_ERR_NUM    = 7
+    AS_ERR_NUM    = 7,
+    AS_ERR_NA     = 8
 } AsErrCode;
 
 /* Cell style flags */
@@ -297,6 +298,10 @@ enum {
     AS_CMD_SORT_DESC,
     AS_CMD_FILL_DOWN,
     AS_CMD_FILL_RIGHT,
+    AS_CMD_REMOVE_DUPES,
+    AS_CMD_TEXT_TO_COLS,
+    AS_CMD_TRANSPOSE,
+    AS_CMD_DEFINE_NAME,
 
     AS_CMD_INS_IMAGE = 700,
     AS_CMD_INS_TEXTBLOCK,
@@ -369,6 +374,14 @@ typedef struct AsEvent {
     int w, h;
 } AsEvent;
 
+#define AS_MAX_NAMES 64
+
+typedef struct AsNamedRange {
+    char     name[48];
+    int      sheet_idx;
+    uint32_t c0, r0, c1, r1;
+} AsNamedRange;
+
 typedef struct AsWorkbook {
     AsSheet     *sheets[AS_MAX_SHEETS];
     int          sheet_count;
@@ -382,6 +395,9 @@ typedef struct AsWorkbook {
     AsUndoEntry  undo_ring[AS_UNDO_MAX];
     int          undo_count;
     int          undo_pos;
+    /* Named ranges (Excel / Lotus 1-2-3 / SuperCalc) */
+    AsNamedRange names[AS_MAX_NAMES];
+    int          name_count;
     /* Internal clipboard for rich cells */
     uint32_t     clip_cols;
     uint32_t     clip_rows;
@@ -465,6 +481,15 @@ void        as_sheet_delete_row(AsWorkbook *wb, int sheet_idx, uint32_t at_row);
 void        as_sheet_insert_col(AsWorkbook *wb, int sheet_idx, uint32_t at_col);
 void        as_sheet_delete_col(AsWorkbook *wb, int sheet_idx, uint32_t at_col);
 void        as_sheet_sort_selection(AsWorkbook *wb, int sheet_idx, int ascending);
+int         as_wb_define_name(AsWorkbook *wb, const char *name, int sheet_idx,
+                              uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1);
+const AsNamedRange *as_wb_find_name(const AsWorkbook *wb, const char *name);
+void        as_formula_shift_refs(const char *src, int dcol, int drow, char *dst, size_t cap);
+void        as_sheet_fill_down(AsWorkbook *wb, int sheet_idx);
+void        as_sheet_fill_right(AsWorkbook *wb, int sheet_idx);
+int         as_sheet_remove_duplicates(AsWorkbook *wb, int sheet_idx);
+int         as_sheet_text_to_columns(AsWorkbook *wb, int sheet_idx, char delim);
+void        as_sheet_transpose_selection(AsWorkbook *wb, int sheet_idx);
 void        as_sheet_copy_selection(AsWorkbook *wb, int sheet_idx, char **tsv_out);
 void        as_sheet_paste_tsv(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, const char *tsv);
 void        as_sheet_paste_internal(AsWorkbook *wb, int sheet_idx, uint32_t dst_c, uint32_t dst_r, int values_only);

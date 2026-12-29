@@ -149,6 +149,12 @@ static struct NewMenu as_newmenu[] = {
     { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
     { NM_ITEM,  (STRPTR)"Sort Ascending (A-Z)",   0,           0, 0, (APTR)AS_CMD_SORT_ASC },
     { NM_ITEM,  (STRPTR)"Sort Descending (Z-A)",  0,           0, 0, (APTR)AS_CMD_SORT_DESC },
+    { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
+    { NM_ITEM,  (STRPTR)"Fill Down",              (STRPTR)"D", 0, 0, (APTR)AS_CMD_FILL_DOWN },
+    { NM_ITEM,  (STRPTR)"Fill Right",             0,           0, 0, (APTR)AS_CMD_FILL_RIGHT },
+    { NM_ITEM,  (STRPTR)"Remove Duplicates",      0,           0, 0, (APTR)AS_CMD_REMOVE_DUPES },
+    { NM_ITEM,  (STRPTR)"Text to Columns (,)",    0,           0, 0, (APTR)AS_CMD_TEXT_TO_COLS },
+    { NM_ITEM,  (STRPTR)"Transpose Selection",    0,           0, 0, (APTR)AS_CMD_TRANSPOSE },
 
     { NM_TITLE, (STRPTR)"Insert", 0, 0, 0, 0 },
     { NM_ITEM,  (STRPTR)"Graphic (ILBM/DataType)...", 0,       0, 0, (APTR)AS_CMD_INS_IMAGE },

@@ -156,6 +156,97 @@ int main(void)
     }
     CHECK(as_img_save_ppm("build/host/aisheet_preview.ppm", app.fb, app.fb_w, app.fb_h), "save preview PPM");
 
+    /* 10. Expanded Lotus 1-2-3, SuperCalc & Excel Formulas + Database D* + Data Handling */
+    {
+        AsWorkbook *w3 = as_wb_create();
+        /* Base data on Sheet1 */
+        as_sheet_set_cell(w3, 0, 0, 0, "Dept", 0);
+        as_sheet_set_cell(w3, 0, 1, 0, "Sales", 0);
+        as_sheet_set_cell(w3, 0, 0, 1, "Eng", 0);   as_sheet_set_cell(w3, 0, 1, 1, "100", 0);
+        as_sheet_set_cell(w3, 0, 0, 2, "Art", 0);   as_sheet_set_cell(w3, 0, 1, 2, "200", 0);
+        as_sheet_set_cell(w3, 0, 0, 3, "Eng", 0);   as_sheet_set_cell(w3, 0, 1, 3, "300", 0);
+        as_sheet_set_cell(w3, 0, 0, 4, "Art", 0);   as_sheet_set_cell(w3, 0, 1, 4, "400", 0);
+        /* Criteria range D1:D2 -> Dept = Eng */
+        as_sheet_set_cell(w3, 0, 3, 0, "Dept", 0);
+        as_sheet_set_cell(w3, 0, 3, 1, "Eng", 0);
+
+        /* Database D* functions (Lotus 1-2-3 / Excel) */
+        as_sheet_set_cell(w3, 0, 5, 0, "=DSUM(A1:B5,\"Sales\",D1:D2)", 0);
+        as_sheet_set_cell(w3, 0, 5, 1, "=DAVG(A1:B5,2,D1:D2)", 0);
+        as_sheet_set_cell(w3, 0, 5, 2, "=DCOUNT(A1:B5,\"Sales\",D1:D2)", 0);
+        as_sheet_set_cell(w3, 0, 5, 3, "=DMAX(A1:B5,\"Sales\",D1:D2)", 0);
+        CHECK(approx(as_sheet_get(w3->sheets[0], 5, 0)->num_val, 400.0), "DSUM == 400");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 5, 1)->num_val, 200.0), "DAVG == 200");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 5, 2)->num_val, 2.0),   "DCOUNT == 2");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 5, 3)->num_val, 300.0), "DMAX == 300");
+
+        /* Named Range + Lotus 1-2-3 +A1, #AND#/#OR#/#NOT#, @STRING, @CTERM */
+        CHECK(as_wb_define_name(w3, "SalesData", 0, 1, 1, 1, 4), "define named range SalesData");
+        as_sheet_set_cell(w3, 0, 6, 0, "=SUM(SalesData)", 0);
+        as_sheet_set_cell(w3, 0, 6, 1, "+B2+B3", 0);
+        as_sheet_set_cell(w3, 0, 6, 2, "=B2>50 #AND# #NOT#(B3<100)", 0);
+        as_sheet_set_cell(w3, 0, 6, 3, "@STRING(12.345,2)", 0);
+        as_sheet_set_cell(w3, 0, 6, 4, "@CTERM(0.1,200,100)", 0);
+        as_sheet_set_cell(w3, 0, 6, 5, "=50% * 200", 0);
+        CHECK(approx(as_sheet_get(w3->sheets[0], 6, 0)->num_val, 1000.0), "Named range SUM(SalesData) == 1000");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 6, 1)->num_val, 300.0),  "Lotus +B2+B3 == 300");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 6, 2)->num_val, 1.0),    "Lotus #AND#/#NOT# == 1");
+        CHECK(strcmp(as_sheet_get(w3->sheets[0], 6, 3)->cached_str, "12.35") == 0, "Lotus @STRING == 12.35");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 6, 4)->num_val, 7.2725), "Lotus @CTERM");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 6, 5)->num_val, 100.0),  "Excel 50% * 200 == 100");
+
+        /* SuperCalc & Excel: XLOOKUP, IFS, IFERROR, SUMPRODUCT, LARGE, SLOPE, IRR, SLN, TEXTJOIN, PROPER, DATE/EDATE */
+        as_sheet_set_cell(w3, 0, 7, 0, "=XLOOKUP(\"Art\",A2:A5,B2:B5,0)", 0);
+        as_sheet_set_cell(w3, 0, 7, 1, "=IFERROR(1/0, 42)", 0);
+        as_sheet_set_cell(w3, 0, 7, 2, "=SUMPRODUCT(B2:B3,B4:B5)", 0); /* 100*300 + 200*400 = 110000 */
+        as_sheet_set_cell(w3, 0, 7, 3, "=LARGE(B2:B5, 2)", 0);         /* 300 */
+        as_sheet_set_cell(w3, 0, 7, 4, "=SLN(10000, 1000, 5)", 0);     /* 1800 */
+        as_sheet_set_cell(w3, 0, 7, 5, "=PROPER(\"amiga final calc\")", 0);
+        as_sheet_set_cell(w3, 0, 7, 6, "=TEXTJOIN(\"-\",1,\"A\",\"\",\"B\",\"C\")", 0);
+        as_sheet_set_cell(w3, 0, 7, 7, "=YEAR(EDATE(DATE(2026,11,15),3))", 0); /* 2027 */
+        as_sheet_set_cell(w3, 0, 7, 8, "=CHOOSE(2,\"X\",\"Y\",\"Z\")", 0);
+        as_sheet_set_cell(w3, 0, 7, 9, "=ISNUM(B2) + ISTEXT(A2)", 0);
+        CHECK(approx(as_sheet_get(w3->sheets[0], 7, 0)->num_val, 200.0),    "XLOOKUP == 200");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 7, 1)->num_val, 42.0),     "IFERROR == 42");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 7, 2)->num_val, 110000.0), "SUMPRODUCT == 110000");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 7, 3)->num_val, 300.0),    "LARGE == 300");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 7, 4)->num_val, 1800.0),   "SLN == 1800");
+        CHECK(strcmp(as_sheet_get(w3->sheets[0], 7, 5)->cached_str, "Amiga Final Calc") == 0, "PROPER");
+        CHECK(strcmp(as_sheet_get(w3->sheets[0], 7, 6)->cached_str, "A-B-C") == 0, "TEXTJOIN");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 7, 7)->num_val, 2027.0),   "EDATE/DATE/YEAR == 2027");
+        CHECK(strcmp(as_sheet_get(w3->sheets[0], 7, 8)->cached_str, "Y") == 0, "CHOOSE");
+        CHECK(approx(as_sheet_get(w3->sheets[0], 7, 9)->num_val, 2.0),      "SuperCalc ISNUM+ISTEXT == 2");
+
+        /* Data Handling: Fill Down (with $ anchor), Remove Duplicates, Text-to-Columns, Transpose */
+        as_sheet_set_cell(w3, 1, 0, 0, "10", 0);
+        as_sheet_set_cell(w3, 1, 0, 1, "20", 0);
+        as_sheet_set_cell(w3, 1, 0, 2, "30", 0);
+        as_sheet_set_cell(w3, 1, 1, 0, "=A1+$A$1", 0);
+        w3->sheets[1]->sel_c0 = 1; w3->sheets[1]->sel_r0 = 0;
+        w3->sheets[1]->sel_c1 = 1; w3->sheets[1]->sel_r1 = 2;
+        as_sheet_fill_down(w3, 1);
+        CHECK(approx(as_sheet_get(w3->sheets[1], 1, 2)->num_val, 40.0), "Fill Down shifted A1->A3 while keeping $A$1");
+
+        as_sheet_set_cell(w3, 2, 0, 0, "a,b,c", 0);
+        w3->sheets[2]->sel_c0 = 0; w3->sheets[2]->sel_r0 = 0;
+        w3->sheets[2]->sel_c1 = 0; w3->sheets[2]->sel_r1 = 0;
+        CHECK(as_sheet_text_to_columns(w3, 2, ',') == 1, "Text-to-Columns split 1 row");
+        CHECK(strcmp(as_sheet_get(w3->sheets[2], 2, 0)->raw, "c") == 0, "Text-to-Columns C1 == c");
+
+        w3->sheets[2]->sel_c0 = 0; w3->sheets[2]->sel_r0 = 0;
+        w3->sheets[2]->sel_c1 = 2; w3->sheets[2]->sel_r1 = 0;
+        as_sheet_transpose_selection(w3, 2);
+        CHECK(strcmp(as_sheet_get(w3->sheets[2], 0, 2)->raw, "c") == 0, "Transpose A3 == c");
+
+        as_sheet_set_cell(w3, 2, 4, 0, "dup", 0);
+        as_sheet_set_cell(w3, 2, 4, 1, "uniq", 0);
+        as_sheet_set_cell(w3, 2, 4, 2, "dup", 0);
+        w3->sheets[2]->sel_c0 = 4; w3->sheets[2]->sel_r0 = 0;
+        w3->sheets[2]->sel_c1 = 4; w3->sheets[2]->sel_r1 = 2;
+        CHECK(as_sheet_remove_duplicates(w3, 2) == 1, "Remove Duplicates removed 1 row");
+        as_wb_destroy(w3);
+    }
+
     as_app_shutdown(&app);
     printf("ALL %d AISHEET REGRESSION TESTS PASSED!\n", g_pass);
     return 0;
