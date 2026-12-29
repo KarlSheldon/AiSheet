@@ -38,6 +38,8 @@ void as_app_shutdown(AsApp *app)
     app->edit_buf = NULL;
     free(app->fb);
     app->fb = NULL;
+    free(app->scale_fb);
+    app->scale_fb = NULL;
     as_wb_destroy(app->wb);
     app->wb = NULL;
     as_fonts_shutdown();
@@ -532,6 +534,29 @@ void as_ui_dispatch_cmd(AsApp *app, int cmd)
             snprintf(app->status_msg, sizeof(app->status_msg), "Display DPI set to %d", next);
             break;
         }
+        case AS_CMD_SCR_SCALE_AUTO:
+            app->ui_scale_pct = 0;
+            snprintf(app->status_msg, sizeof(app->status_msg),
+                     "Screen Scale: Auto (%d%%)", as_app_screen_scale(app));
+            break;
+        case AS_CMD_SCR_SCALE_75:  app->ui_scale_pct = 75;  as_strlcpy(app->status_msg, "Screen Scale: 75% (Compact)", sizeof(app->status_msg)); break;
+        case AS_CMD_SCR_SCALE_100: app->ui_scale_pct = 100; as_strlcpy(app->status_msg, "Screen Scale: 100% (Native)", sizeof(app->status_msg)); break;
+        case AS_CMD_SCR_SCALE_125: app->ui_scale_pct = 125; as_strlcpy(app->status_msg, "Screen Scale: 125%", sizeof(app->status_msg)); break;
+        case AS_CMD_SCR_SCALE_150: app->ui_scale_pct = 150; as_strlcpy(app->status_msg, "Screen Scale: 150%", sizeof(app->status_msg)); break;
+        case AS_CMD_SCR_SCALE_200: app->ui_scale_pct = 200; as_strlcpy(app->status_msg, "Screen Scale: 200% (HiDPI)", sizeof(app->status_msg)); break;
+        case AS_CMD_SCR_SCALE_CYCLE: {
+            static const int scales[] = { 0, 75, 100, 125, 150, 200 };
+            int next = 100;
+            for (int i = 0; i < 6; i++) {
+                if (app->ui_scale_pct == scales[i]) { next = scales[(i + 1) % 6]; break; }
+            }
+            app->ui_scale_pct = next;
+            if (next == 0)
+                snprintf(app->status_msg, sizeof(app->status_msg), "Screen Scale: Auto (%d%%)", as_app_screen_scale(app));
+            else
+                snprintf(app->status_msg, sizeof(app->status_msg), "Screen Scale: %d%%", next);
+            break;
+        }
         case AS_CMD_TOGGLE_GRID:
             app->wb->show_grid = !app->wb->show_grid;
             break;
@@ -805,18 +830,30 @@ static void handle_modal_key(AsApp *app, const AsEvent *ev)
     }
 }
 
-void as_ui_handle_event(AsApp *app, const AsEvent *ev)
+void as_ui_handle_event(AsApp *app, const AsEvent *ev_in)
 {
-    if (!app || !ev) return;
-    if (ev->type == AS_EV_QUIT) { app->running = 0; return; }
-    if (ev->type == AS_EV_RESIZE) {
-        app->win_w = ev->w > 320 ? ev->w : 320;
-        app->win_h = ev->h > 200 ? ev->h : 200;
+    if (!app || !ev_in) return;
+    if (ev_in->type == AS_EV_QUIT) { app->running = 0; return; }
+    if (ev_in->type == AS_EV_RESIZE) {
+        app->win_w = ev_in->w > 320 ? ev_in->w : 320;
+        app->win_h = ev_in->h > 200 ? ev_in->h : 200;
         app->need_redraw = 1;
         return;
     }
-    if (ev->type == AS_EV_REDRAW) { app->need_redraw = 1; return; }
-    if (ev->type == AS_EV_MENU) { as_ui_dispatch_cmd(app, ev->cmd); return; }
+    if (ev_in->type == AS_EV_REDRAW) { app->need_redraw = 1; return; }
+    if (ev_in->type == AS_EV_MENU) { as_ui_dispatch_cmd(app, ev_in->cmd); return; }
+
+    /* Transform physical screen mouse coordinates into logical scaled coordinates */
+    int lw = app->win_w > 0 ? app->win_w : 800;
+    int lh = app->win_h > 0 ? app->win_h : 600;
+    as_app_logical_size(app, &lw, &lh);
+    AsEvent lev = *ev_in;
+    if ((lev.type == AS_EV_MOUSEDOWN || lev.type == AS_EV_MOUSEUP || lev.type == AS_EV_MOUSEMOVE) &&
+        app->win_w > 0 && app->win_h > 0 && (lw != app->win_w || lh != app->win_h)) {
+        lev.x = (lev.x * lw) / app->win_w;
+        lev.y = (lev.y * lh) / app->win_h;
+    }
+    const AsEvent *ev = &lev;
 
     AsSheet *sh = as_wb_active(app->wb);
     if (!sh) return;
@@ -825,7 +862,7 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
         if (ev->type == AS_EV_KEY) handle_modal_key(app, ev);
         else if (ev->type == AS_EV_MOUSEDOWN && app->modal == AS_MODAL_FONT_PICKER) {
             int dw = 400, dh = 260;
-            int dx = (app->win_w - dw) / 2, dy = (app->win_h - dh) / 2;
+            int dx = (lw - dw) / 2, dy = (lh - dh) / 2;
             if (ev->x >= dx + 12 && ev->x <= dx + dw - 12 && ev->y >= dy + 34 && ev->y < dy + 234) {
                 int row = (ev->y - (dy + 34)) / 20;
                 int fid = app->font_picker_scroll + row;
@@ -840,7 +877,7 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
             app->need_redraw = 1;
         } else if (ev->type == AS_EV_MOUSEDOWN && app->modal == AS_MODAL_CLIP_HISTORY) {
             int dw = 400, dh = 260;
-            int dx = (app->win_w - dw) / 2, dy = (app->win_h - dh) / 2;
+            int dx = (lw - dw) / 2, dy = (lh - dh) / 2;
             if (ev->x >= dx + 12 && ev->x <= dx + dw - 12 && ev->y >= dy + 34 && ev->y < dy + 34 + AS_CLIP_HIST_MAX * 24) {
                 int row = (ev->y - (dy + 34)) / 24;
                 if (row >= 0 && row < app->wb->clip_hist_count && as_wb_clip_history_select(app->wb, row)) {
@@ -929,7 +966,7 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
         /* 1. Tabbed Toolbar Hit-Testing */
         if (app->toolbars_visible && ev->y >= tb_y && ev->y < tb_y + tb_h) {
             if (app->tabbed_toolbars && ev->y < tb_y + 20) {
-                if (ev->x >= app->win_w - 64) {
+                if (ev->x >= lw - 64) {
                     as_ui_dispatch_cmd(app, AS_CMD_TOGGLE_TB_TABBED);
                     return;
                 }
@@ -1051,7 +1088,7 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
             /* Locate cell using exact effective scale & minimum cell dimensions */
             uint32_t hit_c = sh->scroll_col, hit_r = sh->scroll_row;
             int cx = 46;
-            for (uint32_t c = sh->scroll_col; c < AS_MAX_COLS && cx < app->win_w; c++) {
+            for (uint32_t c = sh->scroll_col; c < AS_MAX_COLS && cx < lw; c++) {
                 int cw = (as_sheet_col_width(sh, c) * sx_pct) / 100;
                 if (cw < 16) cw = 16;
                 if (ev->x < cx + cw) { hit_c = c; break; }

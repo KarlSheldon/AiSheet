@@ -456,6 +456,50 @@ int main(void)
         app.zoom_pct = 100;
     }
 
+    /* 14. Enhanced Whole-Screen Scaling Tests (Auto, 75% Compact, 125/150/200% HiDPI) */
+    {
+        app.dpi_x = 96; app.dpi_y = 96; app.zoom_pct = 100; app.fit_mode = 0; app.ui_scale_pct = 0;
+        app.win_w = 640; app.win_h = 256;
+        CHECK(as_app_screen_scale(&app) == 75, "Auto screen scale 640x256 HIRES -> 75% compact");
+        app.win_w = 800; app.win_h = 600;
+        CHECK(as_app_screen_scale(&app) == 100, "Auto screen scale 800x600 -> 100% native");
+        app.win_w = 1280; app.win_h = 1024;
+        CHECK(as_app_screen_scale(&app) == 125, "Auto screen scale 1280x1024 RTG -> 125%");
+        app.win_w = 1920; app.win_h = 1080;
+        CHECK(as_app_screen_scale(&app) == 150, "Auto screen scale 1920x1080 RTG -> 150%");
+        app.win_w = 2560; app.win_h = 1440;
+        CHECK(as_app_screen_scale(&app) == 200, "Auto screen scale 2560x1440 RTG -> 200%");
+
+        /* Logical canvas size & 200% crisp 2x integer render + physical-to-logical mouse mapping */
+        app.win_w = 1600; app.win_h = 1200; app.ui_scale_pct = 200;
+        int lw = 0, lh = 0;
+        as_app_logical_size(&app, &lw, &lh);
+        CHECK(lw == 800 && lh == 600, "200% screen scale 1600x1200 -> 800x600 logical");
+        as_render(&app);
+        CHECK(app.fb_w == 1600 && app.fb_h == 1200 && app.scale_w == 800 && app.scale_h == 600,
+              "200% screen scale allocates & renders logical + physical buffers");
+
+        int tb_y, tb_h, fb_y, fb_h, grid_y, grid_h, tab_y, status_y;
+        as_ui_layout_metrics(&app, &tb_y, &tb_h, &fb_y, &fb_h, &grid_y, &grid_h, &tab_y, &status_y);
+        AsEvent mev; memset(&mev, 0, sizeof(mev));
+        mev.type = AS_EV_MOUSEDOWN;
+        mev.x = (46 + 92 + 10) * 2; /* Physical X for logical col B at 200% screen scale */
+        mev.y = (grid_y + 20 + 5) * 2;
+        as_ui_handle_event(&app, &mev);
+        CHECK(as_wb_active(app.wb)->cur_col == 1 && as_wb_active(app.wb)->cur_row == 0,
+              "200% whole-screen scaled mouse click maps accurately to cell B1");
+
+        /* 150% bilinear & 75% compact area-averaging screen scale renders */
+        app.win_w = 1200; app.win_h = 900; app.ui_scale_pct = 150;
+        as_render(&app);
+        CHECK(app.scale_w == 800 && app.scale_h == 600, "150% bilinear screen scale render");
+        app.win_w = 640; app.win_h = 256; app.ui_scale_pct = 75;
+        as_render(&app);
+        CHECK(app.scale_w == 853 && app.scale_h == 341, "75% compact HIRES screen scale render");
+
+        app.win_w = 800; app.win_h = 600; app.ui_scale_pct = 100;
+    }
+
     as_app_shutdown(&app);
     printf("ALL %d AISHEET REGRESSION TESTS PASSED!\n", g_pass);
     return 0;

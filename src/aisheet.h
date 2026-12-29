@@ -266,6 +266,13 @@ enum {
     AS_CMD_ZOOM_FIT_WIDTH,
     AS_CMD_ZOOM_FIT_SHEET,
     AS_CMD_DPI_CYCLE,
+    AS_CMD_SCR_SCALE_AUTO,
+    AS_CMD_SCR_SCALE_75,
+    AS_CMD_SCR_SCALE_100,
+    AS_CMD_SCR_SCALE_125,
+    AS_CMD_SCR_SCALE_150,
+    AS_CMD_SCR_SCALE_200,
+    AS_CMD_SCR_SCALE_CYCLE,
     AS_CMD_TOGGLE_GRID,
     AS_CMD_TOGGLE_FORMULAS,
     AS_CMD_FREEZE_PANES,
@@ -462,6 +469,7 @@ typedef struct AsApp {
     int         zoom_pct;        /* 25..400 */
     int         dpi_x, dpi_y;    /* Screen DPI (default 96x96; AGA non-laced 72x36) */
     int         fit_mode;        /* 0=manual, 1=fit-width, 2=fit-sheet */
+    int         ui_scale_pct;    /* Screen UI scale: 0=Auto, 75, 100, 125, 150, 200 */
     int         default_font_id; /* Auto-selected outline font if loaded */
     int         clip_unit;       /* Amiga clipboard.device unit 0..9 */
     int         use_toolbar_lib;
@@ -488,9 +496,11 @@ typedef struct AsApp {
     char        modal_input[256];
     int         modal_cursor;
     int         font_picker_scroll;
-    /* Offscreen 32-bit ARGB framebuffer */
+    /* Offscreen 32-bit ARGB framebuffer + logical screen-scaling canvas */
     uint32_t   *fb;
     int         fb_w, fb_h;
+    uint32_t   *scale_fb;
+    int         scale_w, scale_h;
     int         need_redraw;
     int         running;
     char        status_msg[160];
@@ -616,6 +626,8 @@ int  as_ui_exec_arexx_file(AsApp *app, const char *path);
 void as_ui_layout_metrics(const AsApp *app, int *tb_y, int *tb_h, int *fb_y, int *fb_h,
                           int *grid_y, int *grid_h, int *tab_y, int *status_y);
 void as_app_effective_scale(const AsApp *app, int *sx_pct, int *sy_pct);
+int  as_app_screen_scale(const AsApp *app);
+void as_app_logical_size(const AsApp *app, int *lw, int *lh);
 
 /* ==================== Platform Layer (amiga_plat.c / host_plat.c) ==================== */
 int      as_plat_init(AsApp *app);

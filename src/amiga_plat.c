@@ -120,6 +120,12 @@ static struct NewMenu as_newmenu[] = {
     { NM_ITEM,  (STRPTR)"Zoom 200%",              0,           0, 0, (APTR)AS_CMD_ZOOM_200 },
     { NM_ITEM,  (STRPTR)"Zoom 400%",              0,           0, 0, (APTR)AS_CMD_ZOOM_400 },
     { NM_ITEM,  (STRPTR)"Cycle DPI (72/96/120/144)", 0,        0, 0, (APTR)AS_CMD_DPI_CYCLE },
+    { NM_ITEM,  (STRPTR)"Screen Scale: Auto",     0,           0, 0, (APTR)AS_CMD_SCR_SCALE_AUTO },
+    { NM_ITEM,  (STRPTR)"Screen Scale: 75% (Compact)", 0,      0, 0, (APTR)AS_CMD_SCR_SCALE_75 },
+    { NM_ITEM,  (STRPTR)"Screen Scale: 100%",     0,           0, 0, (APTR)AS_CMD_SCR_SCALE_100 },
+    { NM_ITEM,  (STRPTR)"Screen Scale: 125%",     0,           0, 0, (APTR)AS_CMD_SCR_SCALE_125 },
+    { NM_ITEM,  (STRPTR)"Screen Scale: 150%",     0,           0, 0, (APTR)AS_CMD_SCR_SCALE_150 },
+    { NM_ITEM,  (STRPTR)"Screen Scale: 200%",     0,           0, 0, (APTR)AS_CMD_SCR_SCALE_200 },
     { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
     { NM_ITEM,  (STRPTR)"Show Gridlines",         0, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)AS_CMD_TOGGLE_GRID },
     { NM_ITEM,  (STRPTR)"Show Formulas",          0, CHECKIT | MENUTOGGLE, 0, (APTR)AS_CMD_TOGGLE_FORMULAS },
@@ -805,12 +811,22 @@ int as_plat_init(AsApp *app)
     if (ctx->menu_strip && ctx->vi) LayoutMenusA(ctx->menu_strip, ctx->vi, NULL);
 
     as_strlcpy(ctx->title_buf, AS_TITLE, sizeof(ctx->title_buf));
+    int scr_w = ctx->screen->Width > 0 ? ctx->screen->Width : 800;
+    int scr_h = ctx->screen->Height > 0 ? ctx->screen->Height : 600;
+    int top_y = ctx->own_screen ? 12 : (ctx->screen->BarHeight > 0 ? ctx->screen->BarHeight + 1 : 20);
+    int init_w = app->win_w;
+    int init_h = app->win_h;
+    if (init_w > scr_w) init_w = scr_w;
+    if (init_h > scr_h - top_y) init_h = scr_h - top_y;
+    if (init_w < 320) init_w = 320;
+    if (init_h < 200) init_h = 200;
+
     ctx->window = OpenWindowTags(NULL,
         WA_CustomScreen, (ULONG)ctx->screen,
-        WA_Left, 0, WA_Top, ctx->own_screen ? 12 : 20,
-        WA_Width, app->win_w, WA_Height, app->win_h,
-        WA_MinWidth, 480, WA_MinHeight, 300,
-        WA_MaxWidth, 1920, WA_MaxHeight, 1200,
+        WA_Left, 0, WA_Top, top_y,
+        WA_Width, init_w, WA_Height, init_h,
+        WA_MinWidth, 320, WA_MinHeight, 200,
+        WA_MaxWidth, (ULONG)~0UL, WA_MaxHeight, (ULONG)~0UL,
         WA_Title, (ULONG)ctx->title_buf,
         WA_Flags, WFLG_SIZEGADGET | WFLG_DRAGBAR | WFLG_DEPTHGADGET |
                   WFLG_CLOSEGADGET | WFLG_ACTIVATE | WFLG_NEWLOOKMENUS | WFLG_REPORTMOUSE,

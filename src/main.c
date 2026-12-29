@@ -157,6 +157,22 @@ int main(int argc, char **argv)
             int d = atoi(argv[++i]);
             if (d < 36) d = 36; if (d > 288) d = 288;
             app.dpi_x = app.dpi_y = d;
+        } else if (strcmp(a, "--ui-scale") == 0 && i + 1 < argc) {
+            const char *sv = argv[++i];
+            if (as_strcasecmp(sv, "auto") == 0) app.ui_scale_pct = 0;
+            else {
+                int s = atoi(sv);
+                if (s < 75) s = 75;
+                if (s > 200) s = 200;
+                app.ui_scale_pct = s;
+            }
+        } else if (strcmp(a, "--screen") == 0 && i + 1 < argc) {
+            int sw = 0, sh = 0;
+            if (sscanf(argv[++i], "%dx%d", &sw, &sh) == 2 && sw >= 320 && sh >= 200) {
+                if (sw > 3840) sw = 3840;
+                if (sh > 2160) sh = 2160;
+                app.win_w = sw; app.win_h = sh;
+            }
         } else if (strcmp(a, "--list-fonts") == 0) {
             list_fonts = 1; headless = 1;
         } else if (strcmp(a, "--tab") == 0 && i + 1 < argc) {

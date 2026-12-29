@@ -430,6 +430,36 @@ static void cv_blit_scaled(Canvas *cv, const uint32_t *src, int sw, int sh, int 
     }
 }
 
+int as_app_screen_scale(const AsApp *app)
+{
+    if (!app) return 100;
+    if (app->ui_scale_pct > 0) {
+        int s = app->ui_scale_pct;
+        if (s < 75) s = 75;
+        if (s > 200) s = 200;
+        return s;
+    }
+    /* Auto screen scaling based on physical resolution & DPI */
+    if (app->win_w >= 2200) return 200;
+    if (app->win_w >= 1600 || app->dpi_x >= 144) return 150;
+    if (app->win_w >= 1200 || app->dpi_x >= 120) return 125;
+    if (app->win_h > 0 && app->win_h <= 280) return 75; /* Compact fit for 640x256 HIRES */
+    return 100;
+}
+
+void as_app_logical_size(const AsApp *app, int *lw, int *lh)
+{
+    int pw = (app && app->win_w > 0) ? app->win_w : 800;
+    int ph = (app && app->win_h > 0) ? app->win_h : 600;
+    int uis = as_app_screen_scale(app);
+    int w = (uis == 100) ? pw : ((pw * 100 + uis / 2) / uis);
+    int h = (uis == 100) ? ph : ((ph * 100 + uis / 2) / uis);
+    if (w < 320) w = 320;
+    if (h < 200) h = 200;
+    if (lw) *lw = w;
+    if (lh) *lh = h;
+}
+
 void as_app_effective_scale(const AsApp *app, int *sx_pct, int *sy_pct)
 {
     int z = app ? app->zoom_pct : 100;
@@ -439,9 +469,11 @@ void as_app_effective_scale(const AsApp *app, int *sx_pct, int *sy_pct)
     if (app && app->wb && app->fit_mode != 0) {
         const AsSheet *sh = as_wb_active(app->wb);
         if (sh) {
+            int lw = 800, lh = 600;
+            as_app_logical_size(app, &lw, &lh);
             int tb_y, tb_h, fb_y, fb_h, grid_y, grid_h, tab_y, status_y;
             as_ui_layout_metrics(app, &tb_y, &tb_h, &fb_y, &fb_h, &grid_y, &grid_h, &tab_y, &status_y);
-            int avail_w = app->win_w - 50;
+            int avail_w = lw - 50;
             int avail_h = grid_h - 24;
             uint32_t mc = sh->cell_count ? sh->max_col : 5;
             uint32_t mr = sh->cell_count ? sh->max_row : 12;
@@ -463,8 +495,10 @@ void as_app_effective_scale(const AsApp *app, int *sx_pct, int *sy_pct)
 
     int ex = (z * dx) / 96;
     int ey = (z * dy) / 96;
-    if (ex < 25) ex = 25; if (ex > 600) ex = 600;
-    if (ey < 25) ey = 25; if (ey > 600) ey = 600;
+    if (ex < 25) ex = 25;
+    if (ex > 600) ex = 600;
+    if (ey < 25) ey = 25;
+    if (ey > 600) ey = 600;
     if (sx_pct) *sx_pct = ex;
     if (sy_pct) *sy_pct = ey;
 }
@@ -474,6 +508,9 @@ void as_app_effective_scale(const AsApp *app, int *sx_pct, int *sy_pct)
 void as_ui_layout_metrics(const AsApp *app, int *tb_y, int *tb_h, int *fb_y, int *fb_h,
                           int *grid_y, int *grid_h, int *tab_y, int *status_y)
 {
+    int lw = 800, lh = 600;
+    as_app_logical_size(app, &lw, &lh);
+    (void)lw;
     int top = app->native_tb_height;
     int t_h = 0;
     if (app->toolbars_visible) {
@@ -485,7 +522,7 @@ void as_ui_layout_metrics(const AsApp *app, int *tb_y, int *tb_h, int *fb_y, int
     int g_y = f_y + f_h;
     int st_h = 22;
     int sh_tab_h = 22;
-    int g_h = app->win_h - g_y - st_h - sh_tab_h;
+    int g_h = lh - g_y - st_h - sh_tab_h;
     if (g_h < 40) g_h = 40;
 
     if (tb_y) *tb_y = top;
@@ -495,7 +532,7 @@ void as_ui_layout_metrics(const AsApp *app, int *tb_y, int *tb_h, int *fb_y, int
     if (grid_y) *grid_y = g_y;
     if (grid_h) *grid_h = g_h;
     if (tab_y) *tab_y = g_y + g_h;
-    if (status_y) *status_y = app->win_h - st_h;
+    if (status_y) *status_y = lh - st_h;
 }
 
 /* ==================== Tabbed Top Toolbars ==================== */
@@ -755,7 +792,24 @@ void as_render(AsApp *app)
         if (!app->fb) return;
     }
 
-    Canvas cv = { app->fb, app->fb_w, app->fb_h, 0, 0, app->fb_w, app->fb_h };
+    int uis = as_app_screen_scale(app);
+    int lw = app->fb_w, lh = app->fb_h;
+    int use_scale_fb = (uis != 100);
+    if (use_scale_fb) {
+        as_app_logical_size(app, &lw, &lh);
+        if (app->scale_w != lw || app->scale_h != lh || !app->scale_fb) {
+            free(app->scale_fb);
+            app->scale_w = lw;
+            app->scale_h = lh;
+            app->scale_fb = (uint32_t *)calloc((size_t)lw * (size_t)lh, sizeof(uint32_t));
+            if (!app->scale_fb) {
+                use_scale_fb = 0;
+                lw = app->fb_w; lh = app->fb_h;
+            }
+        }
+    }
+
+    Canvas cv = { use_scale_fb ? app->scale_fb : app->fb, lw, lh, 0, 0, lw, lh };
     cv_fill(&cv, 0, 0, cv.w, cv.h, 0xFFB0B8C0U);
 
     int tb_y, tb_h, fb_y, fb_h, grid_y, grid_h, tab_y, status_y;
@@ -1022,14 +1076,16 @@ void as_render(AsApp *app)
 
         AsCell *ac = as_sheet_get(sh, sh->cur_col, sh->cur_row);
         int fid = (ac && ac->style.font_id > 0) ? ac->style.font_id : app->default_font_id;
-        char right_st[144];
+        char right_st[160];
         const char *fm = (app->fit_mode == 1) ? "FW " : (app->fit_mode == 2 ? "FP " : "");
+        char scr_tag[24] = "";
+        if (uis != 100) snprintf(scr_tag, sizeof(scr_tag), "Scr:%d%% | ", uis);
         if (app->clip_unit > 0) {
-            snprintf(right_st, sizeof(right_st), "Clip:U%d | %s | %s%d%% | %ddpi",
-                     app->clip_unit, as_fonts_name(fid), fm, sx_pct, app->dpi_x);
+            snprintf(right_st, sizeof(right_st), "Clip:U%d | %s%s | %s%d%% | %ddpi",
+                     app->clip_unit, scr_tag, as_fonts_name(fid), fm, sx_pct, app->dpi_x);
         } else {
-            snprintf(right_st, sizeof(right_st), "%s | %s%d%% | %ddpi",
-                     as_fonts_name(fid), fm, sx_pct, app->dpi_x);
+            snprintf(right_st, sizeof(right_st), "%s%s | %s%d%% | %ddpi",
+                     scr_tag, as_fonts_name(fid), fm, sx_pct, app->dpi_x);
         }
         int rw = (int)strlen(right_st) * 7 + 12;
         cv_bevel(&cv, cv.w - rw - 4, status_y + 2, rw, 18, 0xFFD0D6DEU, 1);
@@ -1104,6 +1160,26 @@ void as_render(AsApp *app)
             cv_bevel(&cv, dx + 16, dy + 58, dw - 32, 24, 0xFFFFFFFFU, 1);
             cv_draw_ui_text(&cv, dx + 22, dy + 66, app->modal_input, 0xFF101820U, 0);
             cv_draw_ui_text(&cv, dx + 16, dy + 120, "Press Enter to confirm, Esc to cancel", 0xFF1A4B8CU, 0);
+        }
+    }
+
+    /* 8. Present logical scaled canvas to physical screen framebuffer */
+    if (use_scale_fb && app->scale_fb) {
+        if (app->fb_w == lw * 2 && app->fb_h == lh * 2) {
+            /* Fast crisp 2x integer pixel-doubling */
+            for (int y = 0; y < lh; y++) {
+                const uint32_t *src = app->scale_fb + (size_t)y * lw;
+                uint32_t *d0 = app->fb + (size_t)(y * 2) * app->fb_w;
+                uint32_t *d1 = d0 + app->fb_w;
+                for (int x = 0; x < lw; x++) {
+                    uint32_t p = src[x];
+                    d0[x * 2] = p; d0[x * 2 + 1] = p;
+                    d1[x * 2] = p; d1[x * 2 + 1] = p;
+                }
+            }
+        } else {
+            Canvas phys = { app->fb, app->fb_w, app->fb_h, 0, 0, app->fb_w, app->fb_h };
+            cv_blit_scaled(&phys, app->scale_fb, lw, lh, 0, 0, app->fb_w, app->fb_h);
         }
     }
 
