@@ -419,6 +419,8 @@ typedef struct as_font_face {
     uint16_t num_hmetrics;
     uint16_t loca_fmt;
     uint8_t  is_fixed;
+    uint8_t  is_bold;
+    uint8_t  is_italic;
     /* SFNT tables */
     sfnt_tbl_t cmap, hmtx, loca, glyf, kern, cff, name_tbl, post;
     /* CFF tables */
@@ -1258,12 +1260,23 @@ static int32_t cgif_kern_pair(const as_font_face_t *f, uint32_t lcp, uint32_t rc
 }
 
 /* ==================== .otag Tag-List Parser ==================== */
-#define AS_OTAG_ID      0x80001001U
-#define AS_OT_INDIRECT  0x00010000U
-#define AS_OT_FILEIDENT 0x80000100U
-#define AS_OT_ENGINE    0x80000101U
-#define AS_OT_FAMILY    0x80000102U
-#define AS_OT_ISFIXED   0x80000107U
+#define AS_OTAG_ID_STD   0x80000001U /* Real AmigaOS OT_FileIdent (TAG_USER | 1) */
+#define AS_OTAG_ID_ALT   0x80001001U /* Alternate OT_Level1 ID */
+#define AS_OT_INDIRECT_STD 0x00008000U
+#define AS_OT_INDIRECT_ALT 0x00010000U
+#define AS_OT_FILEIDENT_STD 0x80000001U
+#define AS_OT_ENGINE_STD    0x80000002U
+#define AS_OT_FAMILY_STD    0x80000003U
+#define AS_OT_ISFIXED_STD   0x8000000BU
+#define AS_OT_FILEIDENT_ALT 0x80000100U
+#define AS_OT_ENGINE_ALT    0x80000101U
+#define AS_OT_FAMILY_ALT    0x80000102U
+#define AS_OT_ISFIXED_ALT   0x80000107U
+
+static int is_otag_magic(uint32_t m)
+{
+    return (m == AS_OTAG_ID_STD || m == AS_OTAG_ID_ALT);
+}
 
 static int parse_otag_buf(const uint8_t *buf, size_t len,
                           char *eng, size_t eng_sz,
@@ -1273,20 +1286,23 @@ static int parse_otag_buf(const uint8_t *buf, size_t len,
 {
     size_t pos = 0;
     if (!buf || len < 16) return 0;
-    if (as_read_be32(buf) != AS_OTAG_ID) return 0;
+    if (!is_otag_magic(as_read_be32(buf))) return 0;
     pos = 8;
     while (pos + 8 <= len) {
         uint32_t tag = as_read_be32(buf + pos);
         uint32_t val = as_read_be32(buf + pos + 4);
         pos += 8;
         if (tag == 0) break;
-        if (tag == (AS_OT_ENGINE | AS_OT_INDIRECT) && val < len && eng) {
+        if ((tag == (AS_OT_ENGINE_STD | AS_OT_INDIRECT_STD) ||
+             tag == (AS_OT_ENGINE_ALT | AS_OT_INDIRECT_ALT)) && val < len && eng) {
             as_strlcpy(eng, (const char *)(buf + val), eng_sz);
-        } else if (tag == (AS_OT_FAMILY | AS_OT_INDIRECT) && val < len && fam) {
+        } else if ((tag == (AS_OT_FAMILY_STD | AS_OT_INDIRECT_STD) ||
+                    tag == (AS_OT_FAMILY_ALT | AS_OT_INDIRECT_ALT)) && val < len && fam) {
             as_strlcpy(fam, (const char *)(buf + val), fam_sz);
-        } else if (tag == (AS_OT_FILEIDENT | AS_OT_INDIRECT) && val < len && file_ref) {
+        } else if ((tag == (AS_OT_FILEIDENT_STD | AS_OT_INDIRECT_STD) ||
+                    tag == (AS_OT_FILEIDENT_ALT | AS_OT_INDIRECT_ALT)) && val < len && file_ref) {
             as_strlcpy(file_ref, (const char *)(buf + val), ref_sz);
-        } else if (tag == AS_OT_ISFIXED && is_fixed) {
+        } else if ((tag == AS_OT_ISFIXED_STD || tag == AS_OT_ISFIXED_ALT) && is_fixed) {
             *is_fixed = (val != 0);
         }
     }
@@ -1305,6 +1321,10 @@ static void free_face(as_font_face_t *f)
     free(f->bullet_otag_raw);
     f->bullet_otag_raw = NULL;
 #endif
+    if (f->wb_handle) {
+        as_plat_wb_font_close(f->wb_handle);
+        f->wb_handle = NULL;
+    }
     gc_clear(&f->cache);
     free(f->raw);
     memset(f, 0, sizeof(*f));
@@ -1358,6 +1378,8 @@ int as_fonts_get_info(int font_id, AsFontInfo *out)
     out->ascender = f->ascender;
     out->descender = f->descender;
     out->is_fixed = f->is_fixed;
+    out->is_bold = f->is_bold;
+    out->is_italic = f->is_italic;
     out->num_glyphs = f->num_glyphs;
     out->wb_size = f->wb_size;
     as_strlcpy(out->name, f->name, sizeof(out->name));
@@ -1381,6 +1403,7 @@ const char *as_fonts_kind_tag(int kind)
         case AS_FONTTYPE_OPENTYPE:    return "OTF";
         case AS_FONTTYPE_INTELLIFONT: return "IF";
         case AS_FONTTYPE_BULLET:      return "BUL";
+        case AS_FONTTYPE_WORKBENCH:   return "WB";
         default:                      return "BMP";
     }
 }
@@ -1448,7 +1471,7 @@ static void base_no_ext(const char *path, char *out, size_t cap)
 static int load_sfnt_into(as_font_face_t *f, uint8_t *buf, size_t len, const char *path, const char *override_name)
 {
     uint32_t dir_off = 0, sig;
-    sfnt_tbl_t head_t = {0}, maxp_t = {0}, hhea_t = {0};
+    sfnt_tbl_t head_t = {0}, maxp_t = {0}, hhea_t = {0}, os2_t = {0};
 
     if (len < 12) return 0;
     sig = as_read_be32(buf);
@@ -1479,6 +1502,16 @@ static int load_sfnt_into(as_font_face_t *f, uint8_t *buf, size_t len, const cha
     f->descender = read_bes16(buf + hhea_t.off + 6);
     f->num_hmetrics = as_read_be16(buf + hhea_t.off + 34);
     if (f->post.len >= 16) f->is_fixed = (uint8_t)(as_read_be32(buf + f->post.off + 12) != 0);
+    if (sfnt_find_table(buf, len, dir_off, "OS/2", &os2_t) && os2_t.len >= 72) {
+        uint16_t weight = as_read_be16(buf + os2_t.off + 4);
+        uint16_t fsel   = as_read_be16(buf + os2_t.off + 62);
+        int16_t  tasc   = read_bes16(buf + os2_t.off + 68);
+        int16_t  tdesc  = read_bes16(buf + os2_t.off + 70);
+        if (weight >= 600 || (fsel & 32)) f->is_bold = 1;
+        if (fsel & 1) f->is_italic = 1;
+        if (tasc > 0 && f->ascender <= 0) f->ascender = tasc;
+        if (tdesc < 0 && f->descender >= 0) f->descender = tdesc;
+    }
 
     if (f->kind == AS_FONTTYPE_TRUETYPE) {
         if (!sfnt_find_table(buf, len, dir_off, "loca", &f->loca) ||
@@ -1633,7 +1666,7 @@ int as_fonts_open_file(const char *path)
     if (!buf) return -1;
 
     /* Handle Amiga .otag indirection */
-    if (len >= 16 && as_read_be32(buf) == AS_OTAG_ID) {
+    if (len >= 16 && is_otag_magic(as_read_be32(buf))) {
         if (!parse_otag_buf(buf, len, otag_eng, sizeof(otag_eng), otag_fam, sizeof(otag_fam),
                             otag_ref, sizeof(otag_ref), &otag_fixed)) {
             free(buf);
@@ -1808,26 +1841,138 @@ int as_fonts_register_wb(const char *font_name, int size)
     return slot;
 }
 
-/* ==================== Metrics & Glyph Rendering ==================== */
+/* ==================== UTF-8 / Latin-1 & Metrics / Glyph Rendering ==================== */
 
-static int builtin_char_adv(int font_id, int px_h, uint8_t style_flags, char ch)
+uint32_t as_utf8_next(const char **p)
+{
+    const unsigned char *s;
+    if (!p || !*p || !**p) return 0;
+    s = (const unsigned char *)(*p);
+    if (s[0] < 0x80) {
+        *p += 1;
+        return (uint32_t)s[0];
+    }
+    if ((s[0] & 0xE0) == 0xC0 && (s[1] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(s[0] & 0x1F) << 6) | (uint32_t)(s[1] & 0x3F);
+        *p += 2;
+        return cp;
+    }
+    if ((s[0] & 0xF0) == 0xE0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(s[0] & 0x0F) << 12) |
+                      ((uint32_t)(s[1] & 0x3F) << 6) |
+                      (uint32_t)(s[2] & 0x3F);
+        *p += 3;
+        return cp;
+    }
+    if ((s[0] & 0xF8) == 0xF0 && (s[1] & 0xC0) == 0x80 && (s[2] & 0xC0) == 0x80 && (s[3] & 0xC0) == 0x80) {
+        uint32_t cp = ((uint32_t)(s[0] & 0x07) << 18) |
+                      ((uint32_t)(s[1] & 0x3F) << 12) |
+                      ((uint32_t)(s[2] & 0x3F) << 6) |
+                      (uint32_t)(s[3] & 0x3F);
+        *p += 4;
+        return cp;
+    }
+    /* Graceful fallback: treat standalone Amiga ISO-8859-1 byte (e.g. 0xA3 = £) as Latin-1 */
+    *p += 1;
+    return (uint32_t)s[0];
+}
+
+static uint8_t *scale_alpha_bilinear(const uint8_t *src, int sw, int sh, int dw, int dh)
+{
+    uint8_t *dst;
+    int32_t step_x, step_y;
+    if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || dw > 384 || dh > 384) return NULL;
+    dst = (uint8_t *)calloc((size_t)dw * (size_t)dh, 1);
+    if (!dst) return NULL;
+    step_x = (sw > 1 && dw > 1) ? (((sw - 1) << 8) / (dw - 1)) : 0;
+    step_y = (sh > 1 && dh > 1) ? (((sh - 1) << 8) / (dh - 1)) : 0;
+    for (int y = 0; y < dh; y++) {
+        int32_t fy = y * step_y;
+        int sy0 = fy >> 8;
+        int sy1 = (sy0 + 1 < sh) ? sy0 + 1 : sy0;
+        uint32_t wy1 = (uint32_t)(fy & 255), wy0 = 256U - wy1;
+        const uint8_t *r0 = src + (size_t)sy0 * (size_t)sw;
+        const uint8_t *r1 = src + (size_t)sy1 * (size_t)sw;
+        uint8_t *out_row = dst + (size_t)y * (size_t)dw;
+        for (int x = 0; x < dw; x++) {
+            int32_t fx = x * step_x;
+            int sx0 = fx >> 8;
+            int sx1 = (sx0 + 1 < sw) ? sx0 + 1 : sx0;
+            uint32_t wx1 = (uint32_t)(fx & 255), wx0 = 256U - wx1;
+            uint32_t v = ((uint32_t)r0[sx0] * wx0 * wy0 + (uint32_t)r0[sx1] * wx1 * wy0 +
+                          (uint32_t)r1[sx0] * wx0 * wy1 + (uint32_t)r1[sx1] * wx1 * wy1) >> 16;
+            out_row[x] = (uint8_t)(v > 255 ? 255 : v);
+        }
+    }
+    return dst;
+}
+
+static int builtin_char_adv(int font_id, int px_h, uint8_t style_flags, uint32_t cp)
 {
     (void)font_id;
-    (void)ch;
+    (void)cp;
     int adv = (px_h * 6) / 10;
     if (adv < 5) adv = 5;
     if (style_flags & AS_STYLE_BOLD) adv += 1;
     return adv;
 }
 
-int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
-                          char ch, int zoom_pct, AsGlyphBitmap *out)
+int as_fonts_kerning(int font_id, int pt_size, uint32_t prev_cp, uint32_t cp, int zoom_pct)
+{
+    const as_font_face_t *f;
+    int px_h;
+    int32_t k = 0;
+    if (!g_fonts_inited) as_fonts_init();
+    if (!prev_cp || !cp || font_id < 0 || font_id >= g_face_count || !g_faces[font_id].used) return 0;
+    f = &g_faces[font_id];
+    if (f->is_fixed || f->kind == AS_FONTTYPE_BITMAP || f->kind == AS_FONTTYPE_WORKBENCH) return 0;
+    if (pt_size < 6) pt_size = 6;
+    if (pt_size > 72) pt_size = 72;
+    px_h = (pt_size * zoom_pct) / 100;
+    if (px_h < 6) px_h = 6;
+    if (px_h > 200) px_h = 200;
+
+    if (f->kind == AS_FONTTYPE_TRUETYPE || f->kind == AS_FONTTYPE_OPENTYPE) {
+        if (!f->kern.len) return 0;
+        uint16_t lg = sfnt_cmap_lookup(f->raw + f->cmap.off, f->cmap.len, prev_cp);
+        uint16_t rg = sfnt_cmap_lookup(f->raw + f->cmap.off, f->cmap.len, cp);
+        if (lg && rg) k = sfnt_kern_pair(f, lg, rg);
+        if (k == 0) return 0;
+        return (int)(((int64_t)k * px_h) / (int64_t)f->upem);
+    }
+    if (f->kind == AS_FONTTYPE_INTELLIFONT) {
+        k = cgif_kern_pair(f, prev_cp, cp);
+        if (k == 0) return 0;
+        return (int)(((int64_t)k * px_h) / (int64_t)f->upem);
+    }
+#ifdef __AMIGA__
+    if (f->kind == AS_FONTTYPE_BULLET && f->bullet_ge && BulletBase) {
+        LONG kern_fp = 0;
+        struct TagItem stags[4], otags[2];
+        stags[0].ti_Tag = OT_PointHeight; stags[0].ti_Data = (ULONG)px_h << 16;
+        stags[1].ti_Tag = OT_GlyphCode;   stags[1].ti_Data = (ULONG)prev_cp;
+        stags[2].ti_Tag = OT_GlyphCode2;  stags[2].ti_Data = (ULONG)cp;
+        stags[3].ti_Tag = TAG_DONE;       stags[3].ti_Data = 0;
+        SetInfoA((struct GlyphEngine *)f->bullet_ge, stags);
+        otags[0].ti_Tag = OT_TextKernPair; otags[0].ti_Data = (ULONG)&kern_fp;
+        otags[1].ti_Tag = TAG_DONE;        otags[1].ti_Data = 0;
+        if (ObtainInfoA((struct GlyphEngine *)f->bullet_ge, otags) == 0 && kern_fp != 0) {
+            return (int)((kern_fp * px_h) >> 16);
+        }
+    }
+#endif
+    return 0;
+}
+
+int as_fonts_render_glyph_cp(int font_id, int pt_size, uint8_t style_flags,
+                             uint32_t cp, int zoom_pct, AsGlyphBitmap *out)
 {
     as_font_face_t *f;
     int px_h;
     gcache_slot_t *slot;
     int32_t adv_px = 0, shear = 0;
     int xmul4 = 4;
+    uint8_t eff_style = style_flags;
 
     if (!g_fonts_inited) as_fonts_init();
     if (!out) return 0;
@@ -1841,8 +1986,12 @@ int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
     if (px_h < 6) px_h = 6;
     if (px_h > 200) px_h = 200;
 
-    int ob = (style_flags & AS_STYLE_ITALIC) ? 15 : 0;
-    slot = gc_find(&f->cache, (uint8_t)ch, (uint16_t)px_h, style_flags, 100, (uint8_t)ob);
+    /* Avoid double-bolding or double-slanting natively bold/italic faces */
+    if (f->is_bold)   eff_style &= (uint8_t)~AS_STYLE_BOLD;
+    if (f->is_italic) eff_style &= (uint8_t)~AS_STYLE_ITALIC;
+
+    int ob = (eff_style & AS_STYLE_ITALIC) ? 15 : 0;
+    slot = gc_find(&f->cache, cp, (uint16_t)px_h, eff_style, 100, (uint8_t)ob);
     if (slot) {
         out->left = slot->left; out->top = slot->top;
         out->width = slot->width; out->height = slot->height;
@@ -1850,19 +1999,44 @@ int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
         return 1;
     }
 
-    slot = gc_alloc(&f->cache, (uint8_t)ch, (uint16_t)px_h, style_flags, 100, (uint8_t)ob);
+    slot = gc_alloc(&f->cache, cp, (uint16_t)px_h, eff_style, 100, (uint8_t)ob);
     if (!slot) return 0;
 
     if (f->kind == AS_FONTTYPE_WORKBENCH && f->wb_handle) {
         uint8_t *alpha = NULL;
         int bw = 0, bh = 0, bl = 0, bt = 0, badv = 0;
-        if (as_plat_wb_font_render(f->wb_handle, ch, style_flags, &alpha, &bw, &bh, &bl, &bt, &badv)) {
+        void *use_h = f->wb_handle;
+        void *tmp_h = NULL;
+        /* If scaled height differs from base Workbench size, try native diskfont size first */
+        if (px_h != f->wb_size && f->path[0]) {
+            tmp_h = as_plat_wb_font_open(f->path, px_h);
+            if (tmp_h) use_h = tmp_h;
+        }
+        char ch8 = (cp < 256) ? (char)(uint8_t)cp : '?';
+        int ok = as_plat_wb_font_render(use_h, ch8, style_flags, &alpha, &bw, &bh, &bl, &bt, &badv);
+        if (tmp_h) as_plat_wb_font_close(tmp_h);
+        if (ok) {
+            /* If native font height still differs from target px_h, scale smoothly via bilinear filter */
+            if (alpha && bh > 0 && bh != px_h) {
+                int nw = (bw * px_h + bh / 2) / bh;
+                int nh = px_h;
+                if (nw < 1) nw = 1;
+                uint8_t *scaled = scale_alpha_bilinear(alpha, bw, bh, nw, nh);
+                if (scaled) {
+                    free(alpha);
+                    alpha = scaled;
+                    bl   = (bl * px_h) / bh;
+                    bt   = (bt * px_h + bh / 2) / bh;
+                    badv = (badv * px_h + bh / 2) / bh;
+                    bw = nw; bh = nh;
+                }
+            }
             slot->alpha = alpha;
             slot->width = bw;
             slot->height = bh;
             slot->left = bl;
             slot->top = bt;
-            slot->advance_x = badv;
+            slot->advance_x = badv > 0 ? badv : (px_h * 6) / 10;
             out->left = slot->left; out->top = slot->top;
             out->width = slot->width; out->height = slot->height;
             out->advance_x = slot->advance_x; out->alpha = slot->alpha;
@@ -1876,33 +2050,47 @@ int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
 #ifdef __AMIGA__
     if (f->kind == AS_FONTTYPE_BULLET && f->bullet_ge && BulletBase) {
         struct GlyphMap *gm = NULL;
-        struct TagItem stags[3], otags[2];
-        stags[0].ti_Tag = OT_PointHeight; stags[0].ti_Data = (ULONG)px_h << 16;
-        stags[1].ti_Tag = OT_GlyphCode;   stags[1].ti_Data = (ULONG)(uint8_t)ch;
-        stags[2].ti_Tag = TAG_DONE;       stags[2].ti_Data = 0;
+        struct TagItem stags[6], otags[2];
+        int ti = 0;
+        stags[ti].ti_Tag = OT_PointHeight; stags[ti++].ti_Data = (ULONG)px_h << 16;
+        stags[ti].ti_Tag = OT_GlyphCode;   stags[ti++].ti_Data = (ULONG)cp;
+        if (eff_style & AS_STYLE_ITALIC) {
+            stags[ti].ti_Tag = OT_ShearSin; stags[ti++].ti_Data = (ULONG)16944; /* sin(~15 deg) in 16.16 */
+            stags[ti].ti_Tag = OT_ShearCos; stags[ti++].ti_Data = (ULONG)63303; /* cos(~15 deg) in 16.16 */
+        } else {
+            stags[ti].ti_Tag = OT_ShearSin; stags[ti++].ti_Data = 0;
+            stags[ti].ti_Tag = OT_ShearCos; stags[ti++].ti_Data = 65536;
+        }
+        stags[ti].ti_Tag = TAG_DONE;       stags[ti].ti_Data = 0;
         SetInfoA((struct GlyphEngine *)f->bullet_ge, stags);
-        otags[0].ti_Tag = OT_GlyphMap;    otags[0].ti_Data = (ULONG)&gm;
-        otags[1].ti_Tag = TAG_DONE;       otags[1].ti_Data = 0;
+        otags[0].ti_Tag = OT_GlyphMap;     otags[0].ti_Data = (ULONG)&gm;
+        otags[1].ti_Tag = TAG_DONE;        otags[1].ti_Data = 0;
         if (ObtainInfoA((struct GlyphEngine *)f->bullet_ge, otags) == 0 && gm && gm->glm_BitMap) {
+            int smear = (eff_style & AS_STYLE_BOLD) ? ((px_h >= 22) ? 2 : 1) : 0;
             int bw = gm->glm_BlackWidth, bh = gm->glm_BlackHeight;
-            if (bw > 0 && bh > 0 && bw <= 384 && bh <= 384) {
-                uint8_t *alpha = (uint8_t *)calloc((size_t)bw * (size_t)bh, 1);
+            if (bw > 0 && bh > 0 && bw + smear <= 384 && bh <= 384) {
+                int outw = bw + smear;
+                uint8_t *alpha = (uint8_t *)calloc((size_t)outw * (size_t)bh, 1);
                 if (alpha) {
                     for (int y = 0; y < bh; y++) {
                         const uint8_t *src = gm->glm_BitMap + (size_t)(gm->glm_BlackTop + y) * gm->glm_BMModulo;
+                        uint8_t *dst = alpha + (size_t)y * (size_t)outw;
                         for (int x = 0; x < bw; x++) {
                             int sx = gm->glm_BlackLeft + x;
-                            if (src[sx >> 3] & (0x80 >> (sx & 7))) alpha[y * bw + x] = 255;
+                            if (src[sx >> 3] & (0x80 >> (sx & 7))) {
+                                dst[x] = 255;
+                                for (int s = 1; s <= smear; s++) dst[x + s] = 255;
+                            }
                         }
                     }
                     slot->alpha = alpha;
-                    slot->width = bw;
+                    slot->width = outw;
                     slot->height = bh;
                     slot->left = (int)(gm->glm_BlackLeft - (gm->glm_XOrigin >> 16));
                     slot->top  = (int)((gm->glm_YOrigin >> 16) - gm->glm_BlackTop);
                 }
             }
-            slot->advance_x = (int)((gm->glm_Width * px_h + 32768) >> 16);
+            slot->advance_x = (int)((gm->glm_Width * px_h + 32768) >> 16) + smear;
             ReleaseInfoA((struct GlyphEngine *)f->bullet_ge, otags);
             out->left = slot->left; out->top = slot->top;
             out->width = slot->width; out->height = slot->height;
@@ -1916,12 +2104,12 @@ int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
         aa_canvas_t cv;
         aa_init(&cv);
         if (f->kind == AS_FONTTYPE_TRUETYPE) {
-            uint16_t gid = sfnt_cmap_lookup(f->raw + f->cmap.off, f->cmap.len, (uint8_t)ch);
+            uint16_t gid = sfnt_cmap_lookup(f->raw + f->cmap.off, f->cmap.len, cp);
             ttf_xform_t xf = { 65536, 0, 0, 65536, 0, 0 };
             adv_px = (int32_t)(((int64_t)sfnt_hmtx_adv(f, gid) * px_h) / (int64_t)f->upem);
             if (gid) ttf_emit_glyph(f, gid, &xf, px_h, xmul4, shear, &cv, 0);
         } else if (f->kind == AS_FONTTYPE_OPENTYPE) {
-            uint16_t gid = sfnt_cmap_lookup(f->raw + f->cmap.off, f->cmap.len, (uint8_t)ch);
+            uint16_t gid = sfnt_cmap_lookup(f->raw + f->cmap.off, f->cmap.len, cp);
             const uint8_t *cs = NULL;
             uint32_t cs_len = 0;
             adv_px = (int32_t)(((int64_t)sfnt_hmtx_adv(f, gid) * px_h) / (int64_t)f->upem);
@@ -1939,7 +2127,7 @@ int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
                 aa_close(&cv);
             }
         } else if (f->kind == AS_FONTTYPE_INTELLIFONT) {
-            const uint8_t *ge = cgif_find_glyph(f, (uint8_t)ch);
+            const uint8_t *ge = cgif_find_glyph(f, cp);
             if (ge) {
                 int32_t raw_adv = (int32_t)read_bes16(ge + 2);
                 uint16_t ncmds = as_read_be16(ge + 4);
@@ -1977,7 +2165,7 @@ int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
                 adv_px = (px_h * 2) / 5;
             }
         }
-        aa_rasterize(&cv, adv_px, px_h, style_flags, slot);
+        aa_rasterize(&cv, adv_px, px_h, eff_style, slot);
         aa_free(&cv);
     }
 
@@ -1985,6 +2173,12 @@ int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
     out->width = slot->width; out->height = slot->height;
     out->advance_x = slot->advance_x; out->alpha = slot->alpha;
     return 1;
+}
+
+int as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
+                          char ch, int zoom_pct, AsGlyphBitmap *out)
+{
+    return as_fonts_render_glyph_cp(font_id, pt_size, style_flags, (uint8_t)ch, zoom_pct, out);
 }
 
 int as_fonts_measure_text(int font_id, int pt_size, uint8_t style_flags,
@@ -1995,17 +2189,25 @@ int as_fonts_measure_text(int font_id, int pt_size, uint8_t style_flags,
     int px_h = (pt_size * zoom_pct) / 100;
     if (px_h < 6) px_h = 6;
     int total = 0;
+    const char *p = text;
     if (font_id < 0 || font_id >= g_face_count || g_faces[font_id].kind == AS_FONTTYPE_BITMAP) {
-        for (const char *p = text; *p; p++) total += builtin_char_adv(font_id, px_h, style_flags, *p);
+        while (*p) {
+            uint32_t cp = as_utf8_next(&p);
+            total += builtin_char_adv(font_id, px_h, style_flags, cp);
+        }
         return total;
     }
-    for (const char *p = text; *p; p++) {
+    uint32_t prev_cp = 0;
+    while (*p) {
+        uint32_t cp = as_utf8_next(&p);
         AsGlyphBitmap gb;
-        if (as_fonts_render_glyph(font_id, pt_size, style_flags, *p, zoom_pct, &gb)) {
+        if (prev_cp) total += as_fonts_kerning(font_id, pt_size, prev_cp, cp, zoom_pct);
+        if (as_fonts_render_glyph_cp(font_id, pt_size, style_flags, cp, zoom_pct, &gb)) {
             total += gb.advance_x;
         } else {
-            total += builtin_char_adv(font_id, px_h, style_flags, *p);
+            total += builtin_char_adv(font_id, px_h, style_flags, cp);
         }
+        prev_cp = cp;
     }
     return total;
 }

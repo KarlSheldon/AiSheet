@@ -741,7 +741,24 @@ static void handle_modal_key(AsApp *app, const AsEvent *ev)
         }
         return;
     }
-    if (app->modal == AS_MODAL_ABOUT || app->modal == AS_MODAL_HELP || app->modal == AS_MODAL_FONT_PICKER) {
+    if (app->modal == AS_MODAL_FONT_PICKER) {
+        int nf = as_fonts_count();
+        int max_scroll = (nf > 10) ? (nf - 10) : 0;
+        if (ev->key == AS_KEY_DOWN && app->font_picker_scroll < max_scroll) app->font_picker_scroll++;
+        else if (ev->key == AS_KEY_UP && app->font_picker_scroll > 0) app->font_picker_scroll--;
+        else if (ev->key == AS_KEY_PGDN) {
+            app->font_picker_scroll += 5;
+            if (app->font_picker_scroll > max_scroll) app->font_picker_scroll = max_scroll;
+        } else if (ev->key == AS_KEY_PGUP) {
+            app->font_picker_scroll -= 5;
+            if (app->font_picker_scroll < 0) app->font_picker_scroll = 0;
+        } else if (ev->key == AS_KEY_RETURN) {
+            app->modal = AS_MODAL_NONE;
+        }
+        app->need_redraw = 1;
+        return;
+    }
+    if (app->modal == AS_MODAL_ABOUT || app->modal == AS_MODAL_HELP) {
         if (ev->key == AS_KEY_RETURN) { app->modal = AS_MODAL_NONE; app->need_redraw = 1; }
         return;
     }
@@ -999,19 +1016,21 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
             return;
         }
 
-        /* 4. Grid & Embedded Object Hit-Test */
+        /* 4. Grid & Embedded Object Hit-Test (DPI / Fit / Zoom scale aware) */
         if (ev->y >= grid_y + 20 && ev->y < grid_y + grid_h && ev->x >= 46) {
             if (app->editing_cell || app->editing_textblk) commit_edit(app);
+            int sx_pct = 100, sy_pct = 100;
+            as_app_effective_scale(app, &sx_pct, &sy_pct);
             /* Check embedded objects top-down */
             int scroll_px_x = 0, scroll_px_y = 0;
             for (uint32_t c = 0; c < sh->scroll_col; c++) scroll_px_x += as_sheet_col_width(sh, c);
             for (uint32_t r = 0; r < sh->scroll_row; r++) scroll_px_y += as_sheet_row_height(sh, r);
             for (int i = sh->obj_count - 1; i >= 0; i--) {
                 AsObject *o = &sh->objects[i];
-                int ox = 46 + ((o->x - scroll_px_x) * app->zoom_pct) / 100;
-                int oy = grid_y + 20 + ((o->y - scroll_px_y) * app->zoom_pct) / 100;
-                int ow = (o->w * app->zoom_pct) / 100;
-                int oh = (o->h * app->zoom_pct) / 100;
+                int ox = 46 + ((o->x - scroll_px_x) * sx_pct) / 100;
+                int oy = grid_y + 20 + ((o->y - scroll_px_y) * sy_pct) / 100;
+                int ow = (o->w * sx_pct) / 100;
+                int oh = (o->h * sy_pct) / 100;
                 if (ev->x >= ox && ev->x <= ox + ow && ev->y >= oy && ev->y <= oy + oh) {
                     if (app->selected_obj_id == o->id && o->type == AS_OBJ_TEXTBLOCK &&
                         ev->x < ox + ow - 10 && ev->y < oy + oh - 10) {
@@ -1029,17 +1048,19 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
             }
             app->selected_obj_id = 0;
 
-            /* Locate cell */
+            /* Locate cell using exact effective scale & minimum cell dimensions */
             uint32_t hit_c = sh->scroll_col, hit_r = sh->scroll_row;
             int cx = 46;
             for (uint32_t c = sh->scroll_col; c < AS_MAX_COLS && cx < app->win_w; c++) {
-                int cw = (as_sheet_col_width(sh, c) * app->zoom_pct) / 100;
+                int cw = (as_sheet_col_width(sh, c) * sx_pct) / 100;
+                if (cw < 16) cw = 16;
                 if (ev->x < cx + cw) { hit_c = c; break; }
                 cx += cw;
             }
             int cy = grid_y + 20;
             for (uint32_t r = sh->scroll_row; r < AS_MAX_ROWS && cy < grid_y + grid_h; r++) {
-                int rh = (as_sheet_row_height(sh, r) * app->zoom_pct) / 100;
+                int rh = (as_sheet_row_height(sh, r) * sy_pct) / 100;
+                if (rh < 14) rh = 14;
                 if (ev->y < cy + rh) { hit_r = r; break; }
                 cy += rh;
             }
@@ -1052,8 +1073,10 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev)
         if (app->drag_mode == 4 || app->drag_mode == 5) {
             AsObject *o = as_sheet_find_object(sh, app->selected_obj_id);
             if (o) {
-                int dx = ((ev->x - app->drag_start_x) * 100) / (app->zoom_pct ? app->zoom_pct : 100);
-                int dy = ((ev->y - app->drag_start_y) * 100) / (app->zoom_pct ? app->zoom_pct : 100);
+                int sx_pct = 100, sy_pct = 100;
+                as_app_effective_scale(app, &sx_pct, &sy_pct);
+                int dx = ((ev->x - app->drag_start_x) * 100) / (sx_pct ? sx_pct : 100);
+                int dy = ((ev->y - app->drag_start_y) * 100) / (sy_pct ? sy_pct : 100);
                 if (app->drag_mode == 4) {
                     o->x = app->drag_orig_x + dx; if (o->x < 0) o->x = 0;
                     o->y = app->drag_orig_y + dy; if (o->y < 0) o->y = 0;

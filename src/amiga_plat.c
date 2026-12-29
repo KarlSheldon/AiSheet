@@ -18,6 +18,7 @@
 #include <exec/memory.h>
 #include <graphics/gfxbase.h>
 #include <graphics/modeid.h>
+#include <graphics/displayinfo.h>
 #include <graphics/rastport.h>
 #include <graphics/text.h>
 #include <intuition/intuition.h>
@@ -541,20 +542,56 @@ int as_plat_dt_export_text(const char *path, const char *text)
 int as_plat_wb_font_scan(void (*cb)(const char *name, int size, void *ud), void *ud)
 {
     if (!DiskfontBase || !cb) return 0;
-    /* Register standard Workbench / Intuition fonts if installed */
-    static const char *common[] = { "topaz.font", "helvetica.font", "times.font", "courier.font", "xen.font", NULL };
     int count = 0;
-    for (int i = 0; common[i]; i++) {
-        struct TextAttr ta;
-        ta.ta_Name = (STRPTR)common[i];
-        ta.ta_YSize = (i == 0) ? 8 : 11;
-        ta.ta_Style = FS_NORMAL;
-        ta.ta_Flags = FPF_DISKFONT | FPF_ROMFONT;
-        struct TextFont *tf = OpenDiskFont(&ta);
-        if (tf) {
-            CloseFont(tf);
-            cb(common[i], (int)ta.ta_YSize, ud);
-            count++;
+
+    /* Dynamically enumerate all installed ROM, Disk, and Scalable Workbench fonts via AvailFonts() */
+    ULONG bufsz = 4096;
+    for (int tries = 0; tries < 3; tries++) {
+        struct AvailFontsHeader *afh = (struct AvailFontsHeader *)calloc(1, bufsz);
+        if (!afh) break;
+        LONG rem = AvailFonts((STRPTR)afh, (LONG)bufsz, AFF_MEMORY | AFF_DISK | AFF_SCALED);
+        if (rem == 0) {
+            UWORD n = afh->afh_NumEntries;
+            const struct AvailFonts *ents = (const struct AvailFonts *)(afh + 1);
+            char seen[24][48];
+            int nseen = 0;
+            for (UWORD i = 0; i < n && nseen < 24; i++) {
+                const char *fn = (const char *)ents[i].af_Attr.ta_Name;
+                int sz = (int)ents[i].af_Attr.ta_YSize;
+                if (!fn || !*fn) continue;
+                if (sz < 6 || sz > 48) sz = 11;
+                int dup = 0;
+                for (int j = 0; j < nseen; j++) {
+                    if (as_strcasecmp(seen[j], fn) == 0) { dup = 1; break; }
+                }
+                if (dup) continue;
+                as_strlcpy(seen[nseen++], fn, sizeof(seen[0]));
+                cb(fn, sz, ud);
+                count++;
+            }
+            free(afh);
+            break;
+        }
+        free(afh);
+        if (rem > 0) bufsz += (ULONG)rem + 512;
+        else break;
+    }
+
+    /* Fallback to standard Workbench fonts if AvailFonts returned none */
+    if (count == 0) {
+        static const char *common[] = { "topaz.font", "helvetica.font", "times.font", "courier.font", "xen.font", NULL };
+        for (int i = 0; common[i]; i++) {
+            struct TextAttr ta;
+            ta.ta_Name = (STRPTR)common[i];
+            ta.ta_YSize = (i == 0) ? 8 : 11;
+            ta.ta_Style = FS_NORMAL;
+            ta.ta_Flags = FPF_DISKFONT | FPF_ROMFONT;
+            struct TextFont *tf = OpenDiskFont(&ta);
+            if (tf) {
+                CloseFont(tf);
+                cb(common[i], (int)ta.ta_YSize, ud);
+                count++;
+            }
         }
     }
     return count;
@@ -586,8 +623,8 @@ int as_plat_wb_font_render(void *handle, char ch, uint8_t style_flags,
     struct TextFont *tf = (struct TextFont *)handle;
     if (!tf || !GfxBase) return 0;
     int h = tf->tf_YSize;
-    int maxw = tf->tf_XSize * 2 + 8;
-    if (h < 4 || h > 96 || maxw > 128) return 0;
+    int maxw = tf->tf_XSize * 2 + 12;
+    if (h < 4 || h > 160 || maxw > 256) return 0;
 
     struct BitMap *bm = AllocBitMap((ULONG)maxw, (ULONG)h, 1, BMF_CLEAR, NULL);
     if (!bm) return 0;
@@ -596,8 +633,9 @@ int as_plat_wb_font_render(void *handle, char ch, uint8_t style_flags,
     rp.BitMap = bm;
     SetFont(&rp, tf);
     ULONG sf = FS_NORMAL;
-    if (style_flags & AS_STYLE_BOLD)   sf |= FSF_BOLD;
-    if (style_flags & AS_STYLE_ITALIC) sf |= FSF_ITALIC;
+    if (style_flags & AS_STYLE_BOLD)      sf |= FSF_BOLD;
+    if (style_flags & AS_STYLE_ITALIC)    sf |= FSF_ITALIC;
+    if (style_flags & AS_STYLE_UNDERLINE) sf |= FSF_UNDERLINED;
     SetSoftStyle(&rp, sf, AskSoftStyle(&rp));
     SetAPen(&rp, 1);
     SetDrMd(&rp, JAM1);
@@ -745,6 +783,22 @@ int as_plat_init(AsApp *app)
         }
     }
     if (!ctx->screen) return 0;
+
+    /* Auto-detect Amiga screen pixel aspect ratio (e.g. 640x256 HIRES non-interlaced vs square RTG) */
+    if (GfxBase && app->dpi_x == 96 && app->dpi_y == 96) {
+        ULONG mid = GetVPModeID(&ctx->screen->ViewPort);
+        if (mid != (ULONG)INVALID_ID) {
+            struct DisplayInfo di;
+            if (GetDisplayInfoData(NULL, (UBYTE *)&di, sizeof(di), DTAG_DISP, mid) >= sizeof(di)) {
+                if (di.Resolution.x > 0 && di.Resolution.y > 0 && di.Resolution.x != di.Resolution.y) {
+                    int dy = (app->dpi_x * (int)di.Resolution.x) / (int)di.Resolution.y;
+                    if (dy < 36) dy = 36;
+                    if (dy > 288) dy = 288;
+                    app->dpi_y = dy;
+                }
+            }
+        }
+    }
 
     ctx->vi = GetVisualInfoA(ctx->screen, NULL);
     ctx->menu_strip = CreateMenusA(as_newmenu, NULL);

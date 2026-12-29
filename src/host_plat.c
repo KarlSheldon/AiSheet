@@ -154,21 +154,68 @@ int as_plat_dt_export_text(const char *path, const char *text)
     return 0;
 }
 
+#include "font_data.h"
+
+typedef struct HostWbFont {
+    char name[48];
+    int  size;
+} HostWbFont;
+
 int as_plat_wb_font_scan(void (*cb)(const char *name, int size, void *ud), void *ud)
 {
-    (void)cb; (void)ud;
-    return 0;
+    if (!cb) return 0;
+    cb("topaz.font", 8, ud);
+    return 1;
 }
 
-void *as_plat_wb_font_open(const char *name, int size) { (void)name; (void)size; return NULL; }
-void  as_plat_wb_font_close(void *handle) { (void)handle; }
-int   as_plat_wb_font_render(void *handle, char ch, uint8_t style_flags,
-                             uint8_t **alpha_out, int *w_out, int *h_out,
-                             int *left_out, int *top_out, int *adv_out)
+void *as_plat_wb_font_open(const char *name, int size)
 {
-    (void)handle; (void)ch; (void)style_flags;
-    (void)alpha_out; (void)w_out; (void)h_out; (void)left_out; (void)top_out; (void)adv_out;
-    return 0;
+    if (!name || !*name) return NULL;
+    HostWbFont *f = (HostWbFont *)calloc(1, sizeof(HostWbFont));
+    if (!f) return NULL;
+    as_strlcpy(f->name, name, sizeof(f->name));
+    f->size = (size >= 6 && size <= 72) ? size : 8;
+    return f;
+}
+
+void as_plat_wb_font_close(void *handle)
+{
+    free(handle);
+}
+
+int as_plat_wb_font_render(void *handle, char ch, uint8_t style_flags,
+                           uint8_t **alpha_out, int *w_out, int *h_out,
+                           int *left_out, int *top_out, int *adv_out)
+{
+    HostWbFont *f = (HostWbFont *)handle;
+    if (!f || !alpha_out || !w_out || !h_out || !left_out || !top_out || !adv_out) return 0;
+    unsigned char uc = (unsigned char)ch;
+    if (uc < 32 || uc > 126) uc = '?';
+    const uint8_t *g = as_font_8x8[uc - 32];
+    int bold = (style_flags & AS_STYLE_BOLD) ? 1 : 0;
+    int ital = (style_flags & AS_STYLE_ITALIC) ? 2 : 0;
+    int w = 8 + bold + ital;
+    int h = 8;
+    uint8_t *alpha = (uint8_t *)calloc((size_t)w * (size_t)h, 1);
+    if (!alpha) return 0;
+    for (int y = 0; y < 8; y++) {
+        uint8_t row = g[y];
+        int sx = ital ? ((7 - y) / 4) : 0;
+        for (int x = 0; x < 8; x++) {
+            if (row & (0x80 >> x)) {
+                int ox = x + sx;
+                if (ox < w) alpha[y * w + ox] = 255;
+                if (bold && ox + 1 < w) alpha[y * w + ox + 1] = 255;
+            }
+        }
+    }
+    *alpha_out = alpha;
+    *w_out = w;
+    *h_out = h;
+    *left_out = 0;
+    *top_out = 7;
+    *adv_out = 8 + bold;
+    return 1;
 }
 
 #endif /* !__AMIGA__ */

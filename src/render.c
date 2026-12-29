@@ -269,16 +269,25 @@ static void cv_draw_styled_text(Canvas *cv, int x, int y, int font_id, int pt_si
 {
     if (!s || !*s) return;
     int px_h = (pt_size * zoom_pct) / 100;
-    if (px_h < 8) px_h = 8;
+    if (px_h < 6) px_h = 6;
     AsFontInfo fi;
-    int use_engine = (as_fonts_get_info(font_id, &fi) && fi.kind != AS_FONTTYPE_BITMAP);
+    int has_fi = as_fonts_get_info(font_id, &fi);
+    int use_engine = (has_fi && fi.kind != AS_FONTTYPE_BITMAP);
     int cx = x;
     int baseline = y + (px_h * 4) / 5;
+    if (use_engine && fi.upem > 0 && fi.ascender > 0) {
+        int asc_px = (int)(((int64_t)fi.ascender * px_h + fi.upem / 2) / fi.upem);
+        if (asc_px >= (px_h / 2) && asc_px <= px_h) baseline = y + asc_px;
+    }
 
-    for (const char *p = s; *p; p++) {
+    const char *p = s;
+    uint32_t prev_cp = 0;
+    while (*p) {
+        uint32_t cp = as_utf8_next(&p);
         if (use_engine) {
             AsGlyphBitmap gb;
-            if (as_fonts_render_glyph(font_id, pt_size, flags, *p, zoom_pct, &gb)) {
+            if (prev_cp) cx += as_fonts_kerning(font_id, pt_size, prev_cp, cp, zoom_pct);
+            if (as_fonts_render_glyph_cp(font_id, pt_size, flags, cp, zoom_pct, &gb)) {
                 if (gb.alpha && gb.width > 0 && gb.height > 0) {
                     int gx0 = cx + gb.left;
                     int gy0 = baseline - gb.top;
@@ -290,13 +299,13 @@ static void cv_draw_styled_text(Canvas *cv, int x, int y, int font_id, int pt_si
                     }
                 }
                 cx += gb.advance_x;
+                prev_cp = cp;
                 continue;
             }
         }
         /* Fractional-height scaled bitmap fallback with proper £ glyph */
-        unsigned char ch = (unsigned char)*p;
-        const uint8_t *glyph = (ch == 0xA3) ? g_glyph_pound :
-                               ((ch >= 32 && ch <= 126) ? as_font_8x8[ch - 32] : as_font_8x8['?' - 32]);
+        const uint8_t *glyph = (cp == 0xA3) ? g_glyph_pound :
+                               ((cp >= 32 && cp <= 126) ? as_font_8x8[cp - 32] : as_font_8x8['?' - 32]);
         int gh = (px_h >= 10) ? px_h : 8;
         int gw = (gh * 7) / 8;
         if (gw < 6) gw = 6;
@@ -315,13 +324,14 @@ static void cv_draw_styled_text(Canvas *cv, int x, int y, int font_id, int pt_si
             }
         }
         cx += gw + ((flags & AS_STYLE_BOLD) ? 1 : 0);
+        prev_cp = cp;
     }
     if (flags & AS_STYLE_UNDERLINE) {
         cv_fill(cv, x, baseline + 2, cx - x, 1, col);
     }
 }
 
-/* Pure-integer 16.8 fixed-point bilinear ARGB image scaler */
+/* Pure-integer adaptive image scaler: area-averaging box filter for >2x downscale, 16.8 bilinear otherwise */
 static void cv_blit_scaled(Canvas *cv, const uint32_t *src, int sw, int sh, int dx, int dy, int dw, int dh)
 {
     if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
@@ -335,6 +345,44 @@ static void cv_blit_scaled(Canvas *cv, const uint32_t *src, int sw, int sh, int 
                 uint32_t px = src[(size_t)y * sw + x];
                 uint8_t a = (uint8_t)(px >> 24);
                 if (a > 0) cv_blend_px(cv, xx, yy, px, a);
+            }
+        }
+        return;
+    }
+
+    /* Area-averaging box filter when downscaling by more than 2x on either axis */
+    if (dw * 2 < sw || dh * 2 < sh) {
+        for (int y = 0; y < dh; y++) {
+            int yy = dy + y;
+            if (yy < cv->cy0 || yy >= cv->cy1) continue;
+            int sy0 = (y * sh) / dh;
+            int sy1 = ((y + 1) * sh) / dh;
+            if (sy1 <= sy0) sy1 = sy0 + 1;
+            if (sy1 > sh) sy1 = sh;
+            for (int x = 0; x < dw; x++) {
+                int xx = dx + x;
+                if (xx < cv->cx0 || xx >= cv->cx1) continue;
+                int sx0 = (x * sw) / dw;
+                int sx1 = ((x + 1) * sw) / dw;
+                if (sx1 <= sx0) sx1 = sx0 + 1;
+                if (sx1 > sw) sx1 = sw;
+                uint32_t sa = 0, sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int sy = sy0; sy < sy1; sy++) {
+                    const uint32_t *row = src + (size_t)sy * sw;
+                    for (int sx = sx0; sx < sx1; sx++) {
+                        uint32_t p = row[sx];
+                        sa += (p >> 24) & 0xFF;
+                        sr += (p >> 16) & 0xFF;
+                        sg += (p >> 8)  & 0xFF;
+                        sb +=  p        & 0xFF;
+                        cnt++;
+                    }
+                }
+                if (cnt == 0) continue;
+                uint32_t a = sa / cnt;
+                if (a == 0) continue;
+                uint32_t out = 0xFF000000U | ((sr / cnt) << 16) | ((sg / cnt) << 8) | (sb / cnt);
+                cv_blend_px(cv, xx, yy, out, (uint8_t)a);
             }
         }
         return;
@@ -1016,9 +1064,14 @@ void as_render(AsApp *app)
             cv_draw_ui_text(&cv, dx + 14, dy + 158, "Double-click TextBox to edit text inline", 0xFF101820U, 0);
             cv_draw_ui_text(&cv, dx + 14, dy + 226, "Press Enter or Esc to close", 0xFF1A4B8CU, 0);
         } else if (app->modal == AS_MODAL_FONT_PICKER) {
-            cv_draw_ui_text(&cv, dx + 10, dy + 9, "Font Picker (WB / TTF / OTF / Intellifont)", 0xFFFFFFFFU, 1);
             int nf = as_fonts_count();
             int max_show = 10;
+            char fhdr[80];
+            snprintf(fhdr, sizeof(fhdr), "Font Picker (WB/TTF/OTF/IF) [%d-%d/%d]",
+                     nf ? app->font_picker_scroll + 1 : 0,
+                     (app->font_picker_scroll + max_show < nf) ? (app->font_picker_scroll + max_show) : nf,
+                     nf);
+            cv_draw_ui_text(&cv, dx + 10, dy + 9, fhdr, 0xFFFFFFFFU, 1);
             for (int i = 0; i < max_show && (app->font_picker_scroll + i) < nf; i++) {
                 int fid = app->font_picker_scroll + i;
                 AsFontInfo fi;
@@ -1031,7 +1084,7 @@ void as_render(AsApp *app)
                 snprintf(flbl, sizeof(flbl), "[%s] %s", as_fonts_kind_tag(fi.kind), fi.name);
                 cv_draw_ui_text(&cv, dx + 18, ry + 5, flbl, 0xFF101820U, cur);
             }
-            cv_draw_ui_text(&cv, dx + 14, dy + dh - 20, "Click font to apply | Esc to close", 0xFF1A4B8CU, 0);
+            cv_draw_ui_text(&cv, dx + 14, dy + dh - 20, "Up/Dn scroll | Click to apply | Esc close", 0xFF1A4B8CU, 0);
         } else if (app->modal == AS_MODAL_CLIP_HISTORY) {
             char hdr[64];
             snprintf(hdr, sizeof(hdr), "Clipboard History (Active Unit %d)", app->clip_unit);

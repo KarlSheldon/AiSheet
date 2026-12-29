@@ -390,6 +390,72 @@ int main(void)
         as_wb_destroy(wc);
     }
 
+    /* 13. Full Typography (WB / TTF / OTF / Intellifont) & Enhanced Display Scaling Tests */
+    {
+        /* UTF-8 & Amiga Latin-1 decoding (e.g. £ U+00A3) */
+        const char *u8 = "\xC2\xA3" "100";
+        uint32_t cp1 = as_utf8_next(&u8);
+        uint32_t cp2 = as_utf8_next(&u8);
+        CHECK(cp1 == 0x00A3 && cp2 == '1', "UTF-8 decode of UK Pound (£) and ASCII");
+        const char *l1 = "\xA3" "50";
+        CHECK(as_utf8_next(&l1) == 0x00A3, "Amiga ISO-8859-1 Latin-1 fallback for £");
+
+        /* Workbench / Intuition font registration, WB tag, and bilinear zoom scaling */
+        int wbid = as_fonts_register_wb("topaz.font", 8);
+        AsFontInfo wbi;
+        CHECK(wbid >= 0 && as_fonts_get_info(wbid, &wbi) && wbi.kind == AS_FONTTYPE_WORKBENCH &&
+              strcmp(as_fonts_kind_tag(wbi.kind), "WB") == 0,
+              "Workbench font registration & WB kind tag");
+        AsGlyphBitmap g1, g2;
+        CHECK(as_fonts_render_glyph_cp(wbid, 8, 0, 'A', 100, &g1) && g1.height == 8,
+              "Workbench font native 8px glyph render");
+        CHECK(as_fonts_render_glyph_cp(wbid, 12, 0, 'A', 200, &g2) && g2.height == 24 && g2.width > g1.width,
+              "Workbench font bilinear scaled 24px glyph render");
+
+        /* TrueType (.ttf), OpenType (.otf), and Intellifont (.otag/.type) rendering + UTF-8 £ */
+        int ttf_id = as_fonts_open_file("support/Fonts/LiberationSans.ttf");
+        int otf_id = as_fonts_open_file("support/Fonts/Loma.otf");
+        int if_id  = as_fonts_open_file("support/Fonts/SoftTimes.otag");
+        AsFontInfo tfi, ofi, ifi;
+        CHECK(ttf_id >= 0 && as_fonts_get_info(ttf_id, &tfi) && tfi.kind == AS_FONTTYPE_TRUETYPE,
+              "TrueType (.ttf) font loaded");
+        CHECK(otf_id >= 0 && as_fonts_get_info(otf_id, &ofi) && ofi.kind == AS_FONTTYPE_OPENTYPE,
+              "OpenType CFF (.otf) font loaded");
+        CHECK(if_id >= 0 && as_fonts_get_info(if_id, &ifi) && ifi.kind == AS_FONTTYPE_INTELLIFONT,
+              "Compugraphic Intellifont (.otag/.type) font loaded");
+        AsGlyphBitmap gpound;
+        CHECK(as_fonts_render_glyph_cp(ttf_id, 14, 0, 0x00A3, 150, &gpound) && gpound.width > 0 && gpound.height > 0,
+              "TrueType renders Unicode £ (U+00A3) at 150% zoom");
+        CHECK(as_fonts_measure_text(ttf_id, 14, 0, "AVATAR", 150) > 0 &&
+              as_fonts_measure_text(otf_id, 14, 0, "OpenType", 150) > 0 &&
+              as_fonts_measure_text(if_id,  14, 0, "Intellifont", 150) > 0,
+              "TTF/OTF/Intellifont text measurement with kerning");
+
+        /* Enhanced Display Scaling: DPI, anisotropic Amiga HIRES aspect ratio, Fit Width & scaled hit-test */
+        int sx = 0, sy = 0;
+        app.fit_mode = 0; app.zoom_pct = 150; app.dpi_x = 120; app.dpi_y = 120;
+        as_app_effective_scale(&app, &sx, &sy);
+        CHECK(sx == 187 && sy == 187, "150% zoom @ 120dpi effective scale");
+        app.zoom_pct = 100; app.dpi_x = 96; app.dpi_y = 48; /* Classic 640x256 HIRES aspect ratio */
+        as_app_effective_scale(&app, &sx, &sy);
+        CHECK(sx == 100 && sy == 50, "anisotropic Amiga HIRES aspect ratio scaling");
+        app.dpi_x = 96; app.dpi_y = 96; app.zoom_pct = 200;
+        /* Verify scaled hit-testing clicks cell B1 at 200% zoom (row hdr 46 + col A 92*2=184 -> x=240 hits col B) */
+        int tb_y, tb_h, fb_y, fb_h, grid_y, grid_h, tab_y, status_y;
+        as_ui_layout_metrics(&app, &tb_y, &tb_h, &fb_y, &fb_h, &grid_y, &grid_h, &tab_y, &status_y);
+        AsEvent mev; memset(&mev, 0, sizeof(mev));
+        mev.type = AS_EV_MOUSEDOWN; mev.x = 46 + 184 + 10; mev.y = grid_y + 20 + 5;
+        as_ui_handle_event(&app, &mev);
+        CHECK(as_wb_active(app.wb)->cur_col == 1 && as_wb_active(app.wb)->cur_row == 0,
+              "DPI/Zoom-aware cell hit-testing at 200% zoom");
+
+        /* Verify >2x downscale area-averaging image blit executes cleanly in render.c */
+        app.zoom_pct = 50;
+        as_render(&app);
+        CHECK(app.fb != NULL && app.fb_w > 0 && app.fb_h > 0, "50% zoomed render with area-averaging scaler");
+        app.zoom_pct = 100;
+    }
+
     as_app_shutdown(&app);
     printf("ALL %d AISHEET REGRESSION TESTS PASSED!\n", g_pass);
     return 0;

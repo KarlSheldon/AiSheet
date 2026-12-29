@@ -31,6 +31,8 @@ typedef struct AsFontInfo {
     int  ascender;
     int  descender;
     int  is_fixed;
+    int  is_bold;
+    int  is_italic;
     int  num_glyphs;
     int  wb_size;
     char name[48];
@@ -49,8 +51,12 @@ int         as_fonts_register_wb(const char *font_name, int size);
 int         as_fonts_scan_dir(const char *dir);
 void        as_fonts_scan_defaults(const char *pref_drawer);
 
+uint32_t    as_utf8_next(const char **p);
+int         as_fonts_kerning(int font_id, int pt_size, uint32_t prev_cp, uint32_t cp, int zoom_pct);
 int         as_fonts_measure_text(int font_id, int pt_size, uint8_t style_flags,
                                   const char *text, int zoom_pct);
+int         as_fonts_render_glyph_cp(int font_id, int pt_size, uint8_t style_flags,
+                                     uint32_t cp, int zoom_pct, AsGlyphBitmap *out);
 int         as_fonts_render_glyph(int font_id, int pt_size, uint8_t style_flags,
                                   char ch, int zoom_pct, AsGlyphBitmap *out);
 
