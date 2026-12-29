@@ -100,7 +100,9 @@ int main(int argc, char **argv)
 
     const char *input_file = NULL;
     const char *pdf_out = NULL, *pdf_sel_out = NULL, *xlsx_out = NULL, *xls_out = NULL;
-    const char *wk1_out = NULL, *csv_out = NULL, *dump_ppm = NULL, *arexx_path = NULL;
+    const char *wk1_out = NULL, *csv_out = NULL, *ods_out = NULL, *slk_out = NULL;
+    const char *dif_out = NULL, *xml_out = NULL, *html_out = NULL, *json_out = NULL;
+    const char *dump_ppm = NULL, *arexx_path = NULL;
     int list_fonts = 0, headless = 0;
 
     for (int i = 1; i < argc; i++) {
@@ -143,6 +145,18 @@ int main(int argc, char **argv)
             xls_out = argv[++i]; headless = 1;
         } else if (strcmp(a, "--export-wk1") == 0 && i + 1 < argc) {
             wk1_out = argv[++i]; headless = 1;
+        } else if (strcmp(a, "--export-ods") == 0 && i + 1 < argc) {
+            ods_out = argv[++i]; headless = 1;
+        } else if (strcmp(a, "--export-slk") == 0 && i + 1 < argc) {
+            slk_out = argv[++i]; headless = 1;
+        } else if (strcmp(a, "--export-dif") == 0 && i + 1 < argc) {
+            dif_out = argv[++i]; headless = 1;
+        } else if (strcmp(a, "--export-xml") == 0 && i + 1 < argc) {
+            xml_out = argv[++i]; headless = 1;
+        } else if (strcmp(a, "--export-html") == 0 && i + 1 < argc) {
+            html_out = argv[++i]; headless = 1;
+        } else if (strcmp(a, "--export-json") == 0 && i + 1 < argc) {
+            json_out = argv[++i]; headless = 1;
         } else if (strcmp(a, "--export-csv") == 0 && i + 1 < argc) {
             csv_out = argv[++i]; headless = 1;
         } else if (strcmp(a, "--dump") == 0 && i + 1 < argc) {
@@ -179,6 +193,12 @@ int main(int argc, char **argv)
     if (xlsx_out)    as_io_save_xlsx(app.wb, xlsx_out);
     if (xls_out)     as_io_save_xls(app.wb, app.wb->active_sheet, xls_out);
     if (wk1_out)     as_io_save_wk1(app.wb, app.wb->active_sheet, wk1_out);
+    if (ods_out)     as_io_save_ods(app.wb, ods_out);
+    if (slk_out)     as_io_save_sylk(app.wb, app.wb->active_sheet, slk_out);
+    if (dif_out)     as_io_save_dif(app.wb, app.wb->active_sheet, dif_out);
+    if (xml_out)     as_io_save_xml(app.wb, xml_out);
+    if (html_out)    as_io_save_html(app.wb, app.wb->active_sheet, html_out);
+    if (json_out)    as_io_save_json(app.wb, app.wb->active_sheet, json_out);
     if (csv_out)     as_io_save_csv(app.wb, app.wb->active_sheet, csv_out, ',');
     if (dump_ppm) {
         as_render(&app);

@@ -247,6 +247,63 @@ int main(void)
         as_wb_destroy(w3);
     }
 
+    /* 11. Wide Format Save & Load Round-Trip Tests (XLS, ODS, SYLK, DIF, XML, HTML, JSON, FTXT) */
+    {
+        /* XLS BIFF2 round-trip */
+        AsWorkbook *wx = as_wb_create();
+        CHECK(as_io_load_xls(wx, 0, "build/host/test.xls"), "load Excel BIFF2 XLS");
+        CHECK(approx(as_sheet_get(wx->sheets[0], 0, 1)->num_val, 20.0), "XLS numeric round-trip");
+        as_wb_destroy(wx);
+
+        /* ODS round-trip (with formulas) */
+        CHECK(as_io_save_ods(wb, "build/host/test.ods"), "save OpenDocument ODS");
+        AsWorkbook *wo = as_wb_create();
+        CHECK(as_io_load_ods(wo, "build/host/test.ods"), "load OpenDocument ODS");
+        CHECK(approx(as_sheet_get(wo->sheets[0], 1, 0)->num_val, 100.0), "ODS formula round-trip");
+        as_wb_destroy(wo);
+
+        /* SYLK round-trip (with formulas) */
+        CHECK(as_io_save_sylk(wb, 0, "build/host/test.slk"), "save SYLK");
+        AsWorkbook *ws = as_wb_create();
+        CHECK(as_io_load_sylk(ws, 0, "build/host/test.slk"), "load SYLK");
+        CHECK(approx(as_sheet_get(ws->sheets[0], 1, 0)->num_val, 100.0), "SYLK formula round-trip");
+        as_wb_destroy(ws);
+
+        /* DIF round-trip */
+        CHECK(as_io_save_dif(wb, 0, "build/host/test.dif"), "save DIF");
+        AsWorkbook *wd = as_wb_create();
+        CHECK(as_io_load_dif(wd, 0, "build/host/test.dif"), "load DIF");
+        CHECK(approx(as_sheet_get(wd->sheets[0], 0, 3)->num_val, 40.0), "DIF numeric round-trip");
+        as_wb_destroy(wd);
+
+        /* Excel 2003 SpreadsheetML XML round-trip */
+        CHECK(as_io_save_xml(wb, "build/host/test.xml"), "save Excel XML");
+        AsWorkbook *wxml = as_wb_create();
+        CHECK(as_io_load_xml(wxml, "build/host/test.xml"), "load Excel XML");
+        CHECK(approx(as_sheet_get(wxml->sheets[0], 1, 0)->num_val, 100.0), "XML formula round-trip");
+        as_wb_destroy(wxml);
+
+        /* HTML Table round-trip */
+        CHECK(as_io_save_html(wb, 0, "build/host/test.html"), "save HTML Table");
+        AsWorkbook *wh = as_wb_create();
+        CHECK(as_io_load_html(wh, 0, "build/host/test.html"), "load HTML Table");
+        CHECK(approx(as_sheet_get(wh->sheets[0], 0, 2)->num_val, 30.0), "HTML round-trip");
+        as_wb_destroy(wh);
+
+        /* JSON round-trip */
+        CHECK(as_io_save_json(wb, 0, "build/host/test.json"), "save JSON");
+        AsWorkbook *wj = as_wb_create();
+        CHECK(as_io_load_json(wj, 0, "build/host/test.json"), "load JSON");
+        CHECK(approx(as_sheet_get(wj->sheets[0], 1, 0)->num_val, 100.0), "JSON formula round-trip");
+        as_wb_destroy(wj);
+
+        /* IFF FTXT round-trip */
+        AsWorkbook *wf = as_wb_create();
+        CHECK(as_io_load_ftxt(wf, 0, "build/host/test.ftxt"), "load IFF FTXT");
+        CHECK(approx(as_sheet_get(wf->sheets[0], 0, 1)->num_val, 20.0), "FTXT round-trip");
+        as_wb_destroy(wf);
+    }
+
     as_app_shutdown(&app);
     printf("ALL %d AISHEET REGRESSION TESTS PASSED!\n", g_pass);
     return 0;

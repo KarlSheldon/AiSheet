@@ -211,7 +211,43 @@ void as_ui_dispatch_cmd(AsApp *app, int cmd)
         case AS_CMD_SAVE_WK1:
             if (as_plat_file_dialog(app, "Save As Lotus 1-2-3 (.wk1)", 1, path, sizeof(path))) {
                 if (as_io_save_wk1(app->wb, app->wb->active_sheet, path))
-                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved Lotus 1-2-3: %s", path);
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved Lotus 1-2-3: %.120s", path);
+            }
+            break;
+        case AS_CMD_SAVE_ODS:
+            if (as_plat_file_dialog(app, "Save As OpenDocument (.ods)", 1, path, sizeof(path))) {
+                if (as_io_save_ods(app->wb, path))
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved OpenDocument: %.120s", path);
+            }
+            break;
+        case AS_CMD_SAVE_SLK:
+            if (as_plat_file_dialog(app, "Save As SYLK (.slk)", 1, path, sizeof(path))) {
+                if (as_io_save_sylk(app->wb, app->wb->active_sheet, path))
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved SYLK: %.120s", path);
+            }
+            break;
+        case AS_CMD_SAVE_DIF:
+            if (as_plat_file_dialog(app, "Save As DIF (.dif)", 1, path, sizeof(path))) {
+                if (as_io_save_dif(app->wb, app->wb->active_sheet, path))
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved DIF: %.120s", path);
+            }
+            break;
+        case AS_CMD_SAVE_XML:
+            if (as_plat_file_dialog(app, "Save As Excel XML (.xml)", 1, path, sizeof(path))) {
+                if (as_io_save_xml(app->wb, path))
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved XML: %.120s", path);
+            }
+            break;
+        case AS_CMD_SAVE_HTML:
+            if (as_plat_file_dialog(app, "Save As HTML Table (.html)", 1, path, sizeof(path))) {
+                if (as_io_save_html(app->wb, app->wb->active_sheet, path))
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved HTML: %.120s", path);
+            }
+            break;
+        case AS_CMD_SAVE_JSON:
+            if (as_plat_file_dialog(app, "Save As JSON (.json)", 1, path, sizeof(path))) {
+                if (as_io_save_json(app->wb, app->wb->active_sheet, path))
+                    snprintf(app->status_msg, sizeof(app->status_msg), "Saved JSON: %.120s", path);
             }
             break;
         case AS_CMD_SAVE_CSV:

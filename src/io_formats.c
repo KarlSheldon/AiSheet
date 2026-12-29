@@ -1098,7 +1098,848 @@ int as_io_save_ftxt(const AsWorkbook *wb, int sheet_idx, const char *path, int s
     return ok;
 }
 
-/* ==================== 7. Extension-Aware Auto Save/Load ==================== */
+int as_io_load_ftxt(AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 12 || sz > 16 * 1024 * 1024) { fclose(f); return 0; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+
+    if (nr < 12 || memcmp(buf, "FORM", 4) != 0 || memcmp(buf + 8, "FTXT", 4) != 0) {
+        free(buf);
+        return 0;
+    }
+    DynBuf txt = {0};
+    size_t pos = 12;
+    while (pos + 8 <= nr) {
+        uint32_t cksz = rd_be32(buf + pos + 4);
+        if (pos + 8 + cksz > nr) break;
+        if (memcmp(buf + pos, "CHRS", 4) == 0 && cksz > 0) {
+            db_put(&txt, buf + pos + 8, cksz);
+        }
+        pos += 8 + cksz + (cksz & 1U);
+    }
+    free(buf);
+    db_putc(&txt, 0);
+    if (txt.data && txt.len > 1) {
+        as_sheet_paste_tsv(wb, sheet_idx, 0, 0, (const char *)txt.data);
+        free(txt.data);
+        return 1;
+    }
+    free(txt.data);
+    return 0;
+}
+
+/* ==================== 7. Microsoft Excel BIFF2/3/4/5 Load (.xls) ==================== */
+
+int as_io_load_xls(AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 8 || sz > 32 * 1024 * 1024) { fclose(f); return 0; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+
+    uint16_t op0 = rd_le16(buf);
+    if (op0 != 0x0009 && op0 != 0x0209 && op0 != 0x0409 && op0 != 0x0809) {
+        free(buf);
+        return 0;
+    }
+
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    size_t p = 0;
+    int cells = 0;
+    while (p + 4 <= nr) {
+        uint16_t op = rd_le16(buf + p);
+        uint16_t rl = rd_le16(buf + p + 2);
+        p += 4;
+        if (p + rl > nr) break;
+        const uint8_t *d = buf + p;
+
+        if (op == 0x000A) break; /* EOF */
+        else if (op == 0x0002 && rl >= 9) { /* BIFF2 INTEGER */
+            uint16_t row = rd_le16(d), col = rd_le16(d + 2);
+            uint16_t iv = rd_le16(d + 7);
+            char num[32]; snprintf(num, sizeof(num), "%u", (unsigned)iv);
+            as_sheet_set_cell(wb, sheet_idx, col, row, num, 0);
+            cells++;
+        } else if ((op == 0x0003 && rl >= 15) || (op == 0x0203 && rl >= 14)) { /* NUMBER */
+            uint16_t row = rd_le16(d), col = rd_le16(d + 2);
+            double dv = rd_le64_double(d + ((op == 0x0003) ? 7 : 6));
+            char num[64]; snprintf(num, sizeof(num), "%.12g", dv);
+            as_sheet_set_cell(wb, sheet_idx, col, row, num, 0);
+            cells++;
+        } else if (op == 0x027E && rl >= 10) { /* BIFF3-8 RK */
+            uint16_t row = rd_le16(d), col = rd_le16(d + 2);
+            uint32_t rk = rd_le32(d + 6);
+            double dv = 0.0;
+            if (rk & 2U) {
+                dv = (double)((int32_t)rk >> 2);
+            } else {
+                uint8_t raw8[8] = {0,0,0,0,0,0,0,0};
+                uint32_t hi = rk & 0xFFFFFFFCU;
+                wr_le32(raw8 + 4, hi);
+                dv = rd_le64_double(raw8);
+            }
+            if (rk & 1U) dv /= 100.0;
+            char num[64]; snprintf(num, sizeof(num), "%.12g", dv);
+            as_sheet_set_cell(wb, sheet_idx, col, row, num, 0);
+            cells++;
+        } else if ((op == 0x0004 && rl >= 8) || (op == 0x0204 && rl >= 8)) { /* LABEL */
+            uint16_t row = rd_le16(d), col = rd_le16(d + 2);
+            size_t slen = (op == 0x0004) ? (size_t)d[7] : (size_t)rd_le16(d + 6);
+            size_t off  = (op == 0x0004) ? 8 : 8;
+            if (off + slen <= rl) {
+                char *txt = (char *)malloc(slen + 1);
+                if (txt) {
+                    memcpy(txt, d + off, slen); txt[slen] = '\0';
+                    as_sheet_set_cell(wb, sheet_idx, col, row, txt, 0);
+                    free(txt);
+                    cells++;
+                }
+            }
+        } else if ((op == 0x0006 || op == 0x0406) && rl >= 15) { /* FORMULA cached value */
+            uint16_t row = rd_le16(d), col = rd_le16(d + 2);
+            double dv = rd_le64_double(d + ((op == 0x0006) ? 7 : 6));
+            if (isfinite(dv)) {
+                char num[64]; snprintf(num, sizeof(num), "%.12g", dv);
+                as_sheet_set_cell(wb, sheet_idx, col, row, num, 0);
+                cells++;
+            }
+        }
+        p += rl;
+    }
+
+    free(buf);
+    wb->auto_calc = saved_auto;
+    as_wb_recalc(wb);
+    return cells > 0 || op0 == 0x0009;
+}
+
+/* ==================== 8. OpenDocument Spreadsheet (.ods) ==================== */
+
+int as_io_save_ods(const AsWorkbook *wb, const char *path)
+{
+    if (!wb || !path || wb->sheet_count <= 0) return 0;
+    ZipPart parts[3];
+    memset(parts, 0, sizeof(parts));
+
+    /* 1. mimetype (must be first, uncompressed) */
+    const char *mime = "application/vnd.oasis.opendocument.spreadsheet";
+    as_strlcpy(parts[0].name, "mimetype", sizeof(parts[0].name));
+    parts[0].data = (uint8_t *)as_strdup(mime);
+    parts[0].len  = strlen(mime);
+
+    /* 2. META-INF/manifest.xml */
+    const char *mf =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\">"
+        "<manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"application/vnd.oasis.opendocument.spreadsheet\"/>"
+        "<manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/>"
+        "</manifest:manifest>";
+    as_strlcpy(parts[1].name, "META-INF/manifest.xml", sizeof(parts[1].name));
+    parts[1].data = (uint8_t *)as_strdup(mf);
+    parts[1].len  = strlen(mf);
+
+    /* 3. content.xml */
+    DynBuf b = {0};
+    db_puts(&b, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" "
+                "xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" "
+                "xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:version=\"1.2\">"
+                "<office:body><office:spreadsheet>");
+    for (int s = 0; s < wb->sheet_count; s++) {
+        const AsSheet *sh = wb->sheets[s];
+        db_puts(&b, "<table:table table:name=\"");
+        xml_escape(&b, sh->name);
+        db_puts(&b, "\">");
+        uint32_t mr = sh->cell_count ? sh->max_row : 0;
+        uint32_t mc = sh->cell_count ? sh->max_col : 0;
+        for (uint32_t r = 0; r <= mr; r++) {
+            db_puts(&b, "<table:table-row>");
+            for (uint32_t c = 0; c <= mc; c++) {
+                const AsCell *cl = as_sheet_get(sh, c, r);
+                if (!cl || cl->type == AS_CELL_EMPTY) {
+                    db_puts(&b, "<table:table-cell/>");
+                } else if (cl->type == AS_CELL_FORMULA && cl->raw) {
+                    db_puts(&b, "<table:table-cell table:formula=\"of:");
+                    xml_escape(&b, cl->raw);
+                    if (cl->is_str_res) {
+                        db_puts(&b, "\" office:value-type=\"string\"><text:p>");
+                        xml_escape(&b, cl->cached_str ? cl->cached_str : "");
+                        db_puts(&b, "</text:p></table:table-cell>");
+                    } else {
+                        char nbuf[96];
+                        snprintf(nbuf, sizeof(nbuf), "\" office:value-type=\"float\" office:value=\"%.12g\"><text:p>%.12g</text:p></table:table-cell>",
+                                 cl->num_val, cl->num_val);
+                        db_puts(&b, nbuf);
+                    }
+                } else if (cl->type == AS_CELL_NUMBER) {
+                    char nbuf[128];
+                    snprintf(nbuf, sizeof(nbuf), "<table:table-cell office:value-type=\"float\" office:value=\"%.12g\"><text:p>%.12g</text:p></table:table-cell>",
+                             cl->num_val, cl->num_val);
+                    db_puts(&b, nbuf);
+                } else {
+                    char txt[512];
+                    as_sheet_format_cell(wb, cl, txt, sizeof(txt));
+                    db_puts(&b, "<table:table-cell office:value-type=\"string\"><text:p>");
+                    xml_escape(&b, txt);
+                    db_puts(&b, "</text:p></table:table-cell>");
+                }
+            }
+            db_puts(&b, "</table:table-row>");
+        }
+        db_puts(&b, "</table:table>");
+    }
+    db_puts(&b, "</office:spreadsheet></office:body></office:document-content>");
+    as_strlcpy(parts[2].name, "content.xml", sizeof(parts[2].name));
+    parts[2].data = b.data; parts[2].len = b.len;
+
+    int ok = write_zip_store(path, parts, 3);
+    for (int i = 0; i < 3; i++) free(parts[i].data);
+    return ok;
+}
+
+int as_io_load_ods(AsWorkbook *wb, const char *path)
+{
+    if (!wb || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 30 || sz > 32 * 1024 * 1024) { fclose(f); return 0; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return 0; }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+
+    if (rd_le32(buf) != 0x04034B50U) { free(buf); return 0; }
+    const char *xml = NULL; size_t xlen_data = 0;
+    size_t p = 0;
+    while (p + 30 <= nr && rd_le32(buf + p) == 0x04034B50U) {
+        uint16_t method = rd_le16(buf + p + 8);
+        uint32_t csz = rd_le32(buf + p + 18);
+        uint16_t nlen = rd_le16(buf + p + 26);
+        uint16_t xlen = rd_le16(buf + p + 28);
+        p += 30;
+        if (p + nlen + xlen + csz > nr) break;
+        if (method == 0 && nlen == 11 && memcmp(buf + p, "content.xml", 11) == 0) {
+            xml = (const char *)(buf + p + nlen + xlen);
+            xlen_data = csz;
+            break;
+        }
+        p += nlen + xlen + csz;
+    }
+    if (!xml || xlen_data == 0) { free(buf); return 0; }
+
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    int sidx = -1;
+    const char *cur = xml, *end = xml + xlen_data;
+    while (cur < end) {
+        const char *tbl = strstr(cur, "<table:table ");
+        if (!tbl || tbl >= end) break;
+        const char *tbl_end = strstr(tbl, "</table:table>");
+        if (!tbl_end || tbl_end >= end) tbl_end = end;
+        sidx++;
+        if (sidx >= wb->sheet_count) as_wb_add_sheet(wb, NULL);
+        const char *nm = strstr(tbl, "table:name=\"");
+        if (nm && nm < tbl_end) {
+            nm += 12;
+            const char *nq = strchr(nm, '"');
+            if (nq && nq < tbl_end) {
+                char sname[48];
+                xml_unescape_into(nm, (size_t)(nq - nm), sname, sizeof(sname));
+                as_strlcpy(wb->sheets[sidx]->name, sname, sizeof(wb->sheets[sidx]->name));
+            }
+        }
+        uint32_t r = 0;
+        const char *rp = tbl;
+        while (rp < tbl_end) {
+            const char *row = strstr(rp, "<table:table-row");
+            if (!row || row >= tbl_end) break;
+            const char *row_end = strstr(row, "</table:table-row>");
+            if (!row_end || row_end >= tbl_end) break;
+            uint32_t c = 0;
+            const char *cp = row;
+            while (cp < row_end) {
+                const char *cell = strstr(cp, "<table:table-cell");
+                if (!cell || cell >= row_end) break;
+                const char *gt = strchr(cell, '>');
+                if (!gt || gt >= row_end) break;
+                int self_close = (gt > cell && gt[-1] == '/');
+                const char *cend = self_close ? gt + 1 : strstr(gt, "</table:table-cell>");
+                if (!cend || cend > row_end) break;
+
+                if (!self_close) {
+                    const char *fattr = strstr(cell, "table:formula=\"");
+                    const char *tp = strstr(gt, "<text:p>");
+                    char val[1024]; val[0] = '\0';
+                    if (fattr && fattr < gt) {
+                        fattr += 15;
+                        const char *fq = strchr(fattr, '"');
+                        if (fq && fq < gt) {
+                            if (strncmp(fattr, "of:", 3) == 0) fattr += 3;
+                            xml_unescape_into(fattr, (size_t)(fq - fattr), val, sizeof(val));
+                        }
+                    } else if (tp && tp < cend) {
+                        tp += 8;
+                        const char *tpe = strstr(tp, "</text:p>");
+                        if (tpe && tpe < cend) xml_unescape_into(tp, (size_t)(tpe - tp), val, sizeof(val));
+                    }
+                    if (val[0]) as_sheet_set_cell(wb, sidx, c, r, val, 0);
+                }
+                c++;
+                cp = self_close ? gt + 1 : cend + 19;
+            }
+            r++;
+            rp = row_end + 18;
+        }
+        cur = tbl_end + 14;
+    }
+
+    free(buf);
+    wb->auto_calc = saved_auto;
+    as_wb_recalc(wb);
+    return sidx >= 0;
+}
+
+/* ==================== 9. SYLK (.slk) - Symbolic Link ==================== */
+
+int as_io_save_sylk(const AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    const AsSheet *sh = wb->sheets[sheet_idx];
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    fprintf(f, "ID;PAiSheet\r\n");
+    fprintf(f, "B;Y%u;X%u\r\n", (unsigned)(sh->max_row + 1U), (unsigned)(sh->max_col + 1U));
+
+    for (size_t bk = 0; bk < sh->bucket_count; bk++) {
+        for (const AsCell *c = sh->buckets[bk]; c; c = c->next) {
+            if (c->type == AS_CELL_EMPTY) continue;
+            fprintf(f, "C;Y%u;X%u;", (unsigned)(c->row + 1U), (unsigned)(c->col + 1U));
+            if (c->type == AS_CELL_NUMBER) {
+                fprintf(f, "K%.12g\r\n", c->num_val);
+            } else if (c->type == AS_CELL_FORMULA && c->raw) {
+                const char *expr = (c->raw[0] == '=') ? c->raw + 1 : c->raw;
+                if (c->is_str_res) fprintf(f, "K\"%s\";E%s\r\n", c->cached_str ? c->cached_str : "", expr);
+                else fprintf(f, "K%.12g;E%s\r\n", c->num_val, expr);
+            } else {
+                char txt[512];
+                as_sheet_format_cell(wb, c, txt, sizeof(txt));
+                fputs("K\"", f);
+                for (const char *p = txt; *p; p++) {
+                    if (*p == ';') fputs(";;", f);
+                    else if (*p != '\r' && *p != '\n') fputc(*p, f);
+                }
+                fputs("\"\r\n", f);
+            }
+        }
+    }
+    fprintf(f, "E\r\n");
+    fclose(f);
+    return 1;
+}
+
+int as_io_load_sylk(AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    char line[2048];
+    uint32_t cur_x = 0, cur_y = 0;
+    int ok = 0;
+    while (fgets(line, sizeof(line), f)) {
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\r' || line[l - 1] == '\n')) line[--l] = '\0';
+        if (strncmp(line, "ID;", 3) == 0) { ok = 1; continue; }
+        if (line[0] == 'E' && line[1] == '\0') break;
+        if (line[0] == 'C' && line[1] == ';') {
+            char kval[1024] = "", eval_f[1024] = "";
+            const char *p = line + 2;
+            while (*p) {
+                char code = *p++;
+                char field[1024]; int fn = 0;
+                while (*p && fn < 1022) {
+                    if (*p == ';') {
+                        if (p[1] == ';') { field[fn++] = ';'; p += 2; continue; }
+                        p++; break;
+                    }
+                    field[fn++] = *p++;
+                }
+                field[fn] = '\0';
+                if (code == 'X') cur_x = (uint32_t)atoi(field);
+                else if (code == 'Y') cur_y = (uint32_t)atoi(field);
+                else if (code == 'K') as_strlcpy(kval, field, sizeof(kval));
+                else if (code == 'E') as_strlcpy(eval_f, field, sizeof(eval_f));
+            }
+            if (cur_x >= 1 && cur_y >= 1) {
+                if (eval_f[0]) {
+                    char fm[1030];
+                    snprintf(fm, sizeof(fm), "=%s", eval_f);
+                    as_sheet_set_cell(wb, sheet_idx, cur_x - 1U, cur_y - 1U, fm, 0);
+                } else if (kval[0]) {
+                    size_t kl = strlen(kval);
+                    if (kl >= 2 && kval[0] == '"' && kval[kl - 1] == '"') {
+                        kval[kl - 1] = '\0';
+                        as_sheet_set_cell(wb, sheet_idx, cur_x - 1U, cur_y - 1U, kval + 1, 0);
+                    } else {
+                        as_sheet_set_cell(wb, sheet_idx, cur_x - 1U, cur_y - 1U, kval, 0);
+                    }
+                }
+                ok = 1;
+            }
+        }
+    }
+    fclose(f);
+    wb->auto_calc = saved_auto;
+    as_wb_recalc(wb);
+    return ok;
+}
+
+/* ==================== 10. DIF (.dif) - Data Interchange Format ==================== */
+
+int as_io_save_dif(const AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    const AsSheet *sh = wb->sheets[sheet_idx];
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    uint32_t nr = sh->cell_count ? (sh->max_row + 1U) : 1U;
+    uint32_t nc = sh->cell_count ? (sh->max_col + 1U) : 1U;
+
+    fprintf(f, "TABLE\r\n0,1\r\n\"%s\"\r\n", sh->name);
+    fprintf(f, "VECTORS\r\n0,%u\r\n\"\"\r\n", (unsigned)nc);
+    fprintf(f, "TUPLES\r\n0,%u\r\n\"\"\r\n", (unsigned)nr);
+    fprintf(f, "DATA\r\n0,0\r\n\"\"\r\n");
+
+    for (uint32_t r = 0; r < nr; r++) {
+        fprintf(f, "-1,0\r\nBOT\r\n");
+        for (uint32_t c = 0; c < nc; c++) {
+            const AsCell *cl = as_sheet_get(sh, c, r);
+            if (!cl || cl->type == AS_CELL_EMPTY) {
+                fprintf(f, "1,0\r\n\"\"\r\n");
+            } else if (cl->type == AS_CELL_NUMBER || (cl->type == AS_CELL_FORMULA && !cl->is_str_res)) {
+                fprintf(f, "0,%.12g\r\nV\r\n", cl->num_val);
+            } else {
+                char txt[512];
+                as_sheet_format_cell(wb, cl, txt, sizeof(txt));
+                fprintf(f, "1,0\r\n\"%s\"\r\n", txt);
+            }
+        }
+    }
+    fprintf(f, "-1,0\r\nEOD\r\n");
+    fclose(f);
+    return 1;
+}
+
+int as_io_load_dif(AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char l1[512], l2[512];
+    int in_data = 0;
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    int row = -1; uint32_t col = 0;
+    while (fgets(l1, sizeof(l1), f)) {
+        size_t n = strlen(l1);
+        while (n > 0 && (l1[n - 1] == '\r' || l1[n - 1] == '\n')) l1[--n] = '\0';
+        if (!in_data) {
+            if (as_strcasecmp(l1, "DATA") == 0) {
+                fgets(l1, sizeof(l1), f); /* 0,0 */
+                fgets(l2, sizeof(l2), f); /* "" */
+                in_data = 1;
+            }
+            continue;
+        }
+        if (!fgets(l2, sizeof(l2), f)) break;
+        size_t n2 = strlen(l2);
+        while (n2 > 0 && (l2[n2 - 1] == '\r' || l2[n2 - 1] == '\n')) l2[--n2] = '\0';
+        int type = 0; double val = 0.0;
+        if (sscanf(l1, "%d,%lf", &type, &val) == 2) {
+            if (type == -1) {
+                if (as_strcasecmp(l2, "EOD") == 0) break;
+                if (as_strcasecmp(l2, "BOT") == 0) { row++; col = 0; }
+            } else if (row >= 0) {
+                if (type == 0) {
+                    char num[64]; snprintf(num, sizeof(num), "%.12g", val);
+                    as_sheet_set_cell(wb, sheet_idx, col, (uint32_t)row, num, 0);
+                } else if (type == 1) {
+                    if (n2 >= 2 && l2[0] == '"' && l2[n2 - 1] == '"') {
+                        l2[n2 - 1] = '\0';
+                        if (l2[1]) as_sheet_set_cell(wb, sheet_idx, col, (uint32_t)row, l2 + 1, 0);
+                    } else if (l2[0]) {
+                        as_sheet_set_cell(wb, sheet_idx, col, (uint32_t)row, l2, 0);
+                    }
+                }
+                col++;
+            }
+        }
+    }
+    fclose(f);
+    wb->auto_calc = saved_auto;
+    as_wb_recalc(wb);
+    return in_data;
+}
+
+/* ==================== 11. Excel 2003 SpreadsheetML (.xml) ==================== */
+
+int as_io_save_xml(const AsWorkbook *wb, const char *path)
+{
+    if (!wb || !path) return 0;
+    DynBuf b = {0};
+    db_puts(&b, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                "<?mso-application progid=\"Excel.Sheet\"?>\n"
+                "<Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" "
+                "xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">\n");
+    for (int s = 0; s < wb->sheet_count; s++) {
+        const AsSheet *sh = wb->sheets[s];
+        db_puts(&b, " <Worksheet ss:Name=\"");
+        xml_escape(&b, sh->name);
+        db_puts(&b, "\">\n  <Table>\n");
+        uint32_t mr = sh->cell_count ? sh->max_row : 0;
+        uint32_t mc = sh->cell_count ? sh->max_col : 0;
+        for (uint32_t r = 0; r <= mr; r++) {
+            db_puts(&b, "   <Row>");
+            for (uint32_t c = 0; c <= mc; c++) {
+                const AsCell *cl = as_sheet_get(sh, c, r);
+                if (!cl || cl->type == AS_CELL_EMPTY) {
+                    db_puts(&b, "<Cell/>");
+                } else if (cl->type == AS_CELL_FORMULA && cl->raw) {
+                    db_puts(&b, "<Cell ss:Formula=\"");
+                    xml_escape(&b, cl->raw);
+                    if (cl->is_str_res) {
+                        db_puts(&b, "\"><Data ss:Type=\"String\">");
+                        xml_escape(&b, cl->cached_str ? cl->cached_str : "");
+                        db_puts(&b, "</Data></Cell>");
+                    } else {
+                        char nbuf[96];
+                        snprintf(nbuf, sizeof(nbuf), "\"><Data ss:Type=\"Number\">%.12g</Data></Cell>", cl->num_val);
+                        db_puts(&b, nbuf);
+                    }
+                } else if (cl->type == AS_CELL_NUMBER) {
+                    char nbuf[96];
+                    snprintf(nbuf, sizeof(nbuf), "<Cell><Data ss:Type=\"Number\">%.12g</Data></Cell>", cl->num_val);
+                    db_puts(&b, nbuf);
+                } else {
+                    char txt[512];
+                    as_sheet_format_cell(wb, cl, txt, sizeof(txt));
+                    db_puts(&b, "<Cell><Data ss:Type=\"String\">");
+                    xml_escape(&b, txt);
+                    db_puts(&b, "</Data></Cell>");
+                }
+            }
+            db_puts(&b, "</Row>\n");
+        }
+        db_puts(&b, "  </Table>\n </Worksheet>\n");
+    }
+    db_puts(&b, "</Workbook>\n");
+    FILE *f = fopen(path, "wb");
+    int ok = 0;
+    if (f) { ok = (fwrite(b.data, 1, b.len, f) == b.len); fclose(f); }
+    free(b.data);
+    return ok;
+}
+
+int as_io_load_xml(AsWorkbook *wb, const char *path)
+{
+    if (!wb || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 20 || sz > 16 * 1024 * 1024) { fclose(f); return 0; }
+    char *xml = (char *)malloc((size_t)sz + 1);
+    if (!xml) { fclose(f); return 0; }
+    size_t nr = fread(xml, 1, (size_t)sz, f);
+    fclose(f);
+    xml[nr] = '\0';
+
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    int sidx = -1;
+    const char *cur = xml;
+    while ((cur = strstr(cur, "<Worksheet")) != NULL) {
+        const char *ws_end = strstr(cur, "</Worksheet>");
+        if (!ws_end) break;
+        sidx++;
+        if (sidx >= wb->sheet_count) as_wb_add_sheet(wb, NULL);
+        const char *nm = strstr(cur, "ss:Name=\"");
+        if (nm && nm < ws_end) {
+            nm += 9;
+            const char *nq = strchr(nm, '"');
+            if (nq && nq < ws_end) {
+                char sname[48];
+                xml_unescape_into(nm, (size_t)(nq - nm), sname, sizeof(sname));
+                as_strlcpy(wb->sheets[sidx]->name, sname, sizeof(wb->sheets[sidx]->name));
+            }
+        }
+        uint32_t r = 0;
+        const char *rp = cur;
+        while ((rp = strstr(rp, "<Row")) != NULL && rp < ws_end) {
+            const char *row_end = strstr(rp, "</Row>");
+            if (!row_end || row_end > ws_end) break;
+            uint32_t c = 0;
+            const char *cp = rp;
+            while ((cp = strstr(cp, "<Cell")) != NULL && cp < row_end) {
+                const char *gt = strchr(cp, '>');
+                if (!gt || gt > row_end) break;
+                int self_close = (gt > cp && gt[-1] == '/');
+                const char *cend = self_close ? gt + 1 : strstr(gt, "</Cell>");
+                if (!cend || cend > row_end) break;
+                if (!self_close) {
+                    char val[1024] = "";
+                    const char *fa = strstr(cp, "ss:Formula=\"");
+                    const char *dt = strstr(gt, "<Data");
+                    if (fa && fa < gt) {
+                        fa += 12;
+                        const char *fq = strchr(fa, '"');
+                        if (fq && fq < gt) xml_unescape_into(fa, (size_t)(fq - fa), val, sizeof(val));
+                    } else if (dt && dt < cend) {
+                        const char *dgt = strchr(dt, '>');
+                        const char *dend = dgt ? strstr(dgt, "</Data>") : NULL;
+                        if (dgt && dend && dend < cend)
+                            xml_unescape_into(dgt + 1, (size_t)(dend - (dgt + 1)), val, sizeof(val));
+                    }
+                    if (val[0]) as_sheet_set_cell(wb, sidx, c, r, val, 0);
+                }
+                c++;
+                cp = self_close ? gt + 1 : cend + 7;
+            }
+            r++;
+            rp = row_end + 6;
+        }
+        cur = ws_end + 12;
+    }
+
+    free(xml);
+    wb->auto_calc = saved_auto;
+    as_wb_recalc(wb);
+    return sidx >= 0;
+}
+
+/* ==================== 12. HTML Table (.html / .htm) ==================== */
+
+int as_io_save_html(const AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    const AsSheet *sh = wb->sheets[sheet_idx];
+    DynBuf b = {0};
+    db_puts(&b, "<!DOCTYPE html>\n<html><head><meta charset=\"UTF-8\"><title>");
+    xml_escape(&b, sh->name);
+    db_puts(&b, "</title><style>table{border-collapse:collapse;font-family:sans-serif;font-size:13px}"
+                "td,th{border:1px solid #bbb;padding:4px 8px}</style></head><body>\n<table>\n");
+    uint32_t mr = sh->cell_count ? sh->max_row : 0;
+    uint32_t mc = sh->cell_count ? sh->max_col : 0;
+    for (uint32_t r = 0; r <= mr; r++) {
+        db_puts(&b, "<tr>");
+        for (uint32_t c = 0; c <= mc; c++) {
+            char txt[512];
+            as_sheet_format_cell(wb, as_sheet_get(sh, c, r), txt, sizeof(txt));
+            db_puts(&b, "<td>");
+            xml_escape(&b, txt);
+            db_puts(&b, "</td>");
+        }
+        db_puts(&b, "</tr>\n");
+    }
+    db_puts(&b, "</table>\n</body></html>\n");
+    FILE *f = fopen(path, "wb");
+    int ok = 0;
+    if (f) { ok = (fwrite(b.data, 1, b.len, f) == b.len); fclose(f); }
+    free(b.data);
+    return ok;
+}
+
+int as_io_load_html(AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 10 || sz > 16 * 1024 * 1024) { fclose(f); return 0; }
+    char *html = (char *)malloc((size_t)sz + 1);
+    if (!html) { fclose(f); return 0; }
+    size_t nr = fread(html, 1, (size_t)sz, f);
+    fclose(f);
+    html[nr] = '\0';
+
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    uint32_t r = 0;
+    int loaded = 0;
+    const char *p = html;
+    while (*p) {
+        if (as_strncasecmp(p, "<tr", 3) == 0 && (p[3] == '>' || isspace((unsigned char)p[3]))) {
+            const char *gt = strchr(p, '>');
+            if (!gt) break;
+            p = gt + 1;
+            uint32_t c = 0;
+            while (*p && as_strncasecmp(p, "</tr", 4) != 0) {
+                if ((as_strncasecmp(p, "<td", 3) == 0 || as_strncasecmp(p, "<th", 3) == 0) &&
+                    (p[3] == '>' || isspace((unsigned char)p[3]))) {
+                    const char *cgt = strchr(p, '>');
+                    if (!cgt) break;
+                    p = cgt + 1;
+                    const char *start = p;
+                    while (*p && as_strncasecmp(p, "</td", 4) != 0 && as_strncasecmp(p, "</th", 4) != 0) p++;
+                    char val[1024];
+                    xml_unescape_into(start, (size_t)(p - start), val, sizeof(val));
+                    if (val[0]) { as_sheet_set_cell(wb, sheet_idx, c, r, val, 0); loaded = 1; }
+                    c++;
+                } else p++;
+            }
+            r++;
+        } else p++;
+    }
+    free(html);
+    wb->auto_calc = saved_auto;
+    as_wb_recalc(wb);
+    return loaded;
+}
+
+/* ==================== 13. JSON (.json) ==================== */
+
+static void json_escape(DynBuf *b, const char *s)
+{
+    db_putc(b, '"');
+    if (s) {
+        for (; *s; s++) {
+            if (*s == '"') db_puts(b, "\\\"");
+            else if (*s == '\\') db_puts(b, "\\\\");
+            else if (*s == '\n') db_puts(b, "\\n");
+            else if (*s == '\t') db_puts(b, "\\t");
+            else if ((unsigned char)*s >= 32) db_putc(b, (uint8_t)*s);
+        }
+    }
+    db_putc(b, '"');
+}
+
+int as_io_save_json(const AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    const AsSheet *sh = wb->sheets[sheet_idx];
+    DynBuf b = {0};
+    db_puts(&b, "[\n");
+    uint32_t mr = sh->cell_count ? sh->max_row : 0;
+    uint32_t mc = sh->cell_count ? sh->max_col : 0;
+    for (uint32_t r = 0; r <= mr; r++) {
+        db_puts(&b, "  [");
+        for (uint32_t c = 0; c <= mc; c++) {
+            const AsCell *cl = as_sheet_get(sh, c, r);
+            if (!cl || cl->type == AS_CELL_EMPTY) {
+                db_puts(&b, "null");
+            } else if (cl->type == AS_CELL_NUMBER) {
+                char nbuf[64]; snprintf(nbuf, sizeof(nbuf), "%.12g", cl->num_val);
+                db_puts(&b, nbuf);
+            } else if (cl->type == AS_CELL_FORMULA && cl->raw) {
+                json_escape(&b, cl->raw);
+            } else {
+                char txt[512];
+                as_sheet_format_cell(wb, cl, txt, sizeof(txt));
+                json_escape(&b, txt);
+            }
+            if (c < mc) db_puts(&b, ", ");
+        }
+        db_puts(&b, (r < mr) ? "],\n" : "]\n");
+    }
+    db_puts(&b, "]\n");
+    FILE *f = fopen(path, "wb");
+    int ok = 0;
+    if (f) { ok = (fwrite(b.data, 1, b.len, f) == b.len); fclose(f); }
+    free(b.data);
+    return ok;
+}
+
+int as_io_load_json(AsWorkbook *wb, int sheet_idx, const char *path)
+{
+    if (!wb || sheet_idx < 0 || sheet_idx >= wb->sheet_count || !path) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 2 || sz > 16 * 1024 * 1024) { fclose(f); return 0; }
+    char *js = (char *)malloc((size_t)sz + 1);
+    if (!js) { fclose(f); return 0; }
+    size_t nr = fread(js, 1, (size_t)sz, f);
+    fclose(f);
+    js[nr] = '\0';
+
+    int saved_auto = wb->auto_calc;
+    wb->auto_calc = 0;
+    const char *p = js;
+    while (*p && *p != '[') p++;
+    if (*p != '[') { free(js); wb->auto_calc = saved_auto; return 0; }
+    p++;
+    uint32_t r = 0; int loaded = 0;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == ']' || !*p) break;
+        if (*p == '[') {
+            p++;
+            uint32_t c = 0;
+            while (*p) {
+                while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+                if (*p == ']' || !*p) { if (*p == ']') p++; break; }
+                if (*p == '"') {
+                    p++;
+                    char buf[1024]; int n = 0;
+                    while (*p && *p != '"' && n < 1023) {
+                        if (*p == '\\' && p[1]) {
+                            p++;
+                            if (*p == 'n') buf[n++] = '\n';
+                            else if (*p == 't') buf[n++] = '\t';
+                            else buf[n++] = *p;
+                            p++;
+                        } else buf[n++] = *p++;
+                    }
+                    if (*p == '"') p++;
+                    buf[n] = '\0';
+                    as_sheet_set_cell(wb, sheet_idx, c, r, buf, 0);
+                    loaded = 1;
+                } else if (strncmp(p, "null", 4) == 0) {
+                    p += 4;
+                } else {
+                    char buf[128]; int n = 0;
+                    while (*p && *p != ',' && *p != ']' && !isspace((unsigned char)*p) && n < 127) buf[n++] = *p++;
+                    buf[n] = '\0';
+                    if (buf[0]) { as_sheet_set_cell(wb, sheet_idx, c, r, buf, 0); loaded = 1; }
+                }
+                c++;
+            }
+            r++;
+        } else p++;
+    }
+    free(js);
+    wb->auto_calc = saved_auto;
+    as_wb_recalc(wb);
+    return loaded;
+}
+
+/* ==================== 14. Extension & Magic-Byte Auto Save/Load ==================== */
 
 static int has_ext(const char *path, const char *ext)
 {
@@ -1113,8 +1954,17 @@ int as_io_save_auto(const AsWorkbook *wb, const char *path)
     if (has_ext(path, ".xls"))  return as_io_save_xls(wb, wb->active_sheet, path);
     if (has_ext(path, ".wk1") || has_ext(path, ".wks"))
         return as_io_save_wk1(wb, wb->active_sheet, path);
+    if (has_ext(path, ".ods"))  return as_io_save_ods(wb, path);
+    if (has_ext(path, ".slk") || has_ext(path, ".sylk"))
+        return as_io_save_sylk(wb, wb->active_sheet, path);
+    if (has_ext(path, ".dif"))  return as_io_save_dif(wb, wb->active_sheet, path);
+    if (has_ext(path, ".xml"))  return as_io_save_xml(wb, path);
+    if (has_ext(path, ".html") || has_ext(path, ".htm"))
+        return as_io_save_html(wb, wb->active_sheet, path);
+    if (has_ext(path, ".json")) return as_io_save_json(wb, wb->active_sheet, path);
     if (has_ext(path, ".csv"))  return as_io_save_csv(wb, wb->active_sheet, path, ',');
-    if (has_ext(path, ".tsv"))  return as_io_save_csv(wb, wb->active_sheet, path, '\t');
+    if (has_ext(path, ".tsv") || has_ext(path, ".txt") || has_ext(path, ".prn"))
+        return as_io_save_csv(wb, wb->active_sheet, path, '\t');
     if (has_ext(path, ".pdf"))  return as_export_pdf(wb, wb->active_sheet, path, 0);
     if (has_ext(path, ".ftxt")) return as_io_save_ftxt(wb, wb->active_sheet, path, 0);
     return as_io_save_asht(wb, path);
@@ -1124,9 +1974,39 @@ int as_io_load_auto(AsWorkbook *wb, const char *path)
 {
     if (!wb || !path || !*path) return 0;
     if (has_ext(path, ".xlsx")) return as_io_load_xlsx(wb, path);
+    if (has_ext(path, ".xls"))  return as_io_load_xls(wb, wb->active_sheet, path);
     if (has_ext(path, ".wk1") || has_ext(path, ".wks"))
         return as_io_load_wk1(wb, wb->active_sheet, path);
+    if (has_ext(path, ".ods"))  return as_io_load_ods(wb, path);
+    if (has_ext(path, ".slk") || has_ext(path, ".sylk"))
+        return as_io_load_sylk(wb, wb->active_sheet, path);
+    if (has_ext(path, ".dif"))  return as_io_load_dif(wb, wb->active_sheet, path);
+    if (has_ext(path, ".xml"))  return as_io_load_xml(wb, path);
+    if (has_ext(path, ".html") || has_ext(path, ".htm"))
+        return as_io_load_html(wb, wb->active_sheet, path);
+    if (has_ext(path, ".json")) return as_io_load_json(wb, wb->active_sheet, path);
+    if (has_ext(path, ".ftxt")) return as_io_load_ftxt(wb, wb->active_sheet, path);
     if (has_ext(path, ".csv"))  return as_io_load_csv(wb, wb->active_sheet, path, ',');
-    if (has_ext(path, ".tsv"))  return as_io_load_csv(wb, wb->active_sheet, path, '\t');
+    if (has_ext(path, ".tsv") || has_ext(path, ".txt") || has_ext(path, ".prn"))
+        return as_io_load_csv(wb, wb->active_sheet, path, '\t');
+
+    /* Content magic-byte sniffing fallback */
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        uint8_t hdr[16] = {0};
+        size_t n = fread(hdr, 1, sizeof(hdr), f);
+        fclose(f);
+        if (n >= 12 && memcmp(hdr, "FORM", 4) == 0 && memcmp(hdr + 8, "ASHT", 4) == 0)
+            return as_io_load_asht(wb, path);
+        if (n >= 12 && memcmp(hdr, "FORM", 4) == 0 && memcmp(hdr + 8, "FTXT", 4) == 0)
+            return as_io_load_ftxt(wb, wb->active_sheet, path);
+        if (n >= 4 && memcmp(hdr, "ID;P", 4) == 0)
+            return as_io_load_sylk(wb, wb->active_sheet, path);
+        if (n >= 5 && memcmp(hdr, "TABLE", 5) == 0)
+            return as_io_load_dif(wb, wb->active_sheet, path);
+        if (n >= 4 && rd_le32(hdr) == 0x04034B50U)
+            return as_io_load_ods(wb, path) || as_io_load_xlsx(wb, path);
+    }
     return as_io_load_asht(wb, path);
 }
+

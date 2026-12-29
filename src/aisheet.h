@@ -215,6 +215,12 @@ enum {
     AS_CMD_SAVE_XLSX,
     AS_CMD_SAVE_XLS,
     AS_CMD_SAVE_WK1,
+    AS_CMD_SAVE_ODS,
+    AS_CMD_SAVE_SLK,
+    AS_CMD_SAVE_DIF,
+    AS_CMD_SAVE_XML,
+    AS_CMD_SAVE_HTML,
+    AS_CMD_SAVE_JSON,
     AS_CMD_SAVE_CSV,
     AS_CMD_EXPORT_PDF_SHEET,
     AS_CMD_EXPORT_PDF_SEL,
@@ -523,11 +529,25 @@ int  as_io_load_csv(AsWorkbook *wb, int sheet_idx, const char *path, char delim)
 int  as_io_save_xlsx(const AsWorkbook *wb, const char *path);
 int  as_io_load_xlsx(AsWorkbook *wb, const char *path);
 int  as_io_save_xls(const AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_load_xls(AsWorkbook *wb, int sheet_idx, const char *path);
 int  as_io_save_wk1(const AsWorkbook *wb, int sheet_idx, const char *path);
 int  as_io_load_wk1(AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_save_ods(const AsWorkbook *wb, const char *path);
+int  as_io_load_ods(AsWorkbook *wb, const char *path);
+int  as_io_save_sylk(const AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_load_sylk(AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_save_dif(const AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_load_dif(AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_save_xml(const AsWorkbook *wb, const char *path);
+int  as_io_load_xml(AsWorkbook *wb, const char *path);
+int  as_io_save_html(const AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_load_html(AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_save_json(const AsWorkbook *wb, int sheet_idx, const char *path);
+int  as_io_load_json(AsWorkbook *wb, int sheet_idx, const char *path);
 int  as_io_save_auto(const AsWorkbook *wb, const char *path);
 int  as_io_load_auto(AsWorkbook *wb, const char *path);
 int  as_io_save_ftxt(const AsWorkbook *wb, int sheet_idx, const char *path, int selection_only);
+int  as_io_load_ftxt(AsWorkbook *wb, int sheet_idx, const char *path);
 
 /* ==================== PDF Exporter (export_pdf.c) ==================== */
 int  as_export_pdf(const AsWorkbook *wb, int sheet_idx, const char *path, int selection_only);

@@ -1,5 +1,7 @@
 # AiSheet 1.0 (Amiga 68060 Spreadsheet)
 
+![AiSheet 1.0 Screenshot](docs/screenshot.png)
+
 Native **Motorola 68060** English spreadsheet for AmigaOS 3.1+ inspired by Softwood's **Final Calc**, named **`AiSheet`**, cross-compiled with GCC (`m68k-amigaos-gcc -m68060 -m68881 -O2 -std=c99 -noixemul`).
 
 Uses **`toolbar.library` v47.1** (window-attached menus `WA_WindowMenu` and docked top toolbar `TB_DOCK_TOP`) with automatic graceful fallback to stock AmigaOS 3.1/3.2 `gadtools.library` pull-down menus and built-in 3D-beveled toolbars. Supports **Workbench (`-WB`)**, **CyberGraphX v40+ RTG (`-CL` / `--rtg`)**, and **native AGA (`-CN` / `--aga`)** displays.
@@ -30,12 +32,14 @@ Uses **`toolbar.library` v47.1** (window-attached menus `WA_WindowMenu` and dock
 - **Amiga Clipboard & Full DataTypes Import/Export**:
   - **Amiga Clipboard (`iffparse.library` / `clipboard.device` unit 0)**: Copy/Cut writes `FORM FTXT` (tab-delimited cells) and supports copying selection snapshots as `FORM ILBM`; Paste imports `FORM FTXT` into cells or `FORM ILBM` as embedded graphics.
   - **Amiga DataTypes (`datatypes.library` v39+)**: Import any installed Picture DataType (`GID_PICTURE` via `PDTM_READPIXELARRAY`) as an embedded graphic, import Text DataTypes (`GID_TEXT`) into cells, and export sheet/selection snapshots as IFF `FORM ILBM` or `FORM FTXT`.
-- **Rich File Formats & PDF Export**:
-  - **Export Selection or Whole Sheet as PDF 1.4** (exact `xref`, styled cells, fills, borders, embedded RGB Image XObjects, editable text blocks, and vector charts).
-  - **Microsoft Excel**: Save & Load **`.xlsx`** (OOXML multi-sheet ZIP archive preserving formulas & values) and Save **`.xls`** (classic BIFF2 binary).
-  - **Lotus 1-2-3**: Save & Load **`.wk1`** binary worksheet format.
-  - **Comma/Tab Delimited**: Save & Load **`.csv`** (RFC 4180) and **`.tsv`**.
-  - **Native Format**: Big-endian Amiga IFF **`FORM ASHT`** preserving all sheets, formulas, styles, column/row dimensions, embedded graphics, editable text blocks, and charts.
+- **Wide Format Save & Load Support + PDF Export**:
+  - **Native**: Big-endian Amiga IFF **`FORM ASHT`** (`.asht`) Save & Load (all sheets, formulas, styles, column/row sizes, embedded graphics, editable text blocks, and charts).
+  - **Microsoft Excel**: **`.xlsx`** (OOXML multi-sheet Save & Load), **`.xls`** (BIFF2/3/4/5/8 Save & Load), and **`.xml`** (Excel 2003 SpreadsheetML multi-sheet Save & Load).
+  - **Lotus 1-2-3**: **`.wk1` / `.wks`** binary worksheet Save & Load.
+  - **OpenDocument**: **`.ods`** (LibreOffice / OpenOffice Calc multi-sheet Save & Load with formulas).
+  - **Classic Interchange**: **SYLK (`.slk`)** Save & Load (preserves values & formulas) and **DIF (`.dif`)** Save & Load (VisiCalc / SuperCalc / 1-2-3 / Excel).
+  - **Web, Data & Amiga Text**: **HTML Table (`.html`/`.htm`)**, **JSON (`.json`)**, **CSV (`.csv`)**, **TSV/PRN/TXT (`.tsv`/`.txt`/`.prn`)**, and Amiga **IFF `FORM FTXT` (`.ftxt`)** Save & Load, with automatic extension & magic-byte detection.
+  - **PDF 1.4 Export**: Export **active selection or whole sheet** as PDF 1.4 (exact `xref`, styled cells, fills, borders, embedded 24-bit RGB Image XObjects, editable text blocks, and vector charts).
 - **Embedded Graphics, Editable Text Blocks & Charts**:
   - Insert movable/resizable **Graphics** (IFF ILBM, BMP, PPM, or any Amiga DataType image).
   - Insert **Editable Text Blocks** directly over the sheet (click to select/drag/resize, double-click or press `F2` to edit text inline).
