@@ -232,6 +232,37 @@ static void cv_draw_ui_text(Canvas *cv, int x, int y, const char *s, uint32_t co
     }
 }
 
+/* Sub-pixel Xiaolin Wu anti-aliased line drawer */
+static void cv_line_aa(Canvas *cv, double x0, double y0, double x1, double y1, uint32_t col)
+{
+    int steep = fabs(y1 - y0) > fabs(x1 - x0);
+    if (steep) { double t = x0; x0 = y0; y0 = t; t = x1; x1 = y1; y1 = t; }
+    if (x0 > x1) { double t = x0; x0 = x1; x1 = t; t = y0; y0 = y1; y1 = t; }
+    double dx = x1 - x0, dy = y1 - y0;
+    double grad = (dx > 1e-6) ? (dy / dx) : 0.0;
+    int ix0 = (int)floor(x0 + 0.5), ix1 = (int)floor(x1 + 0.5);
+    double intery = y0 + grad * (ix0 - x0);
+    for (int x = ix0; x <= ix1; x++) {
+        int iy = (int)floor(intery);
+        double f = intery - (double)iy;
+        uint8_t a0 = (uint8_t)((1.0 - f) * 255.0);
+        uint8_t a1 = (uint8_t)(f * 255.0);
+        if (steep) {
+            cv_blend_px(cv, iy,     x, col, a0);
+            cv_blend_px(cv, iy + 1, x, col, a1);
+        } else {
+            cv_blend_px(cv, x, iy,     col, a0);
+            cv_blend_px(cv, x, iy + 1, col, a1);
+        }
+        intery += grad;
+    }
+}
+
+/* Built-in 8x8 glyph for Latin-1 Pound Sterling (0xA3) */
+static const uint8_t g_glyph_pound[8] = {
+    0x1C, 0x36, 0x30, 0x7C, 0x30, 0x30, 0x7E, 0x00
+};
+
 /* Unified font text renderer (Workbench / TTF / OTF / Intellifont / Bitmap fallback) */
 static void cv_draw_styled_text(Canvas *cv, int x, int y, int font_id, int pt_size,
                                 uint8_t flags, int zoom_pct, const char *s, uint32_t col)
@@ -262,47 +293,132 @@ static void cv_draw_styled_text(Canvas *cv, int x, int y, int font_id, int pt_si
                 continue;
             }
         }
-        /* Crisp scaled built-in bitmap fallback */
+        /* Fractional-height scaled bitmap fallback with proper £ glyph */
         unsigned char ch = (unsigned char)*p;
-        if (ch == 0xA3) ch = 'L'; /* Fallback glyph if bitmap */
-        if (ch < 32 || ch > 126) ch = '?';
-        const uint8_t *glyph = as_font_8x8[ch - 32];
-        int scale = (px_h >= 18) ? 2 : 1;
-        int ty = y + (px_h - 8 * scale) / 2;
-        for (int gy = 0; gy < 8; gy++) {
+        const uint8_t *glyph = (ch == 0xA3) ? g_glyph_pound :
+                               ((ch >= 32 && ch <= 126) ? as_font_8x8[ch - 32] : as_font_8x8['?' - 32]);
+        int gh = (px_h >= 10) ? px_h : 8;
+        int gw = (gh * 7) / 8;
+        if (gw < 6) gw = 6;
+        int ty = y + (px_h - gh) / 2;
+        for (int dy = 0; dy < gh; dy++) {
+            int gy = (dy * 8) / gh;
             uint8_t row = glyph[gy];
-            for (int gx = 0; gx < 8; gx++) {
+            int ital = (flags & AS_STYLE_ITALIC) ? ((gh - 1 - dy) / 5) : 0;
+            for (int dx = 0; dx < gw; dx++) {
+                int gx = (dx * 8) / gw;
                 if (row & (0x80 >> gx)) {
-                    int ital = (flags & AS_STYLE_ITALIC) ? ((7 - gy) / 3) : 0;
-                    cv_fill(cv, cx + gx * scale + ital, ty + gy * scale, scale, scale, col);
+                    cv_blend_px(cv, cx + dx + ital, ty + dy, col, 255);
                     if (flags & AS_STYLE_BOLD)
-                        cv_fill(cv, cx + gx * scale + ital + 1, ty + gy * scale, scale, scale, col);
+                        cv_blend_px(cv, cx + dx + ital + 1, ty + dy, col, 255);
                 }
             }
         }
-        cx += (7 * scale) + ((flags & AS_STYLE_BOLD) ? 1 : 0);
+        cx += gw + ((flags & AS_STYLE_BOLD) ? 1 : 0);
     }
     if (flags & AS_STYLE_UNDERLINE) {
         cv_fill(cv, x, baseline + 2, cx - x, 1, col);
     }
 }
 
+/* Pure-integer 16.8 fixed-point bilinear ARGB image scaler */
 static void cv_blit_scaled(Canvas *cv, const uint32_t *src, int sw, int sh, int dx, int dy, int dw, int dh)
 {
     if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    if (dw == sw && dh == sh) {
+        for (int y = 0; y < dh; y++) {
+            int yy = dy + y;
+            if (yy < cv->cy0 || yy >= cv->cy1) continue;
+            for (int x = 0; x < dw; x++) {
+                int xx = dx + x;
+                if (xx < cv->cx0 || xx >= cv->cx1) continue;
+                uint32_t px = src[(size_t)y * sw + x];
+                uint8_t a = (uint8_t)(px >> 24);
+                if (a > 0) cv_blend_px(cv, xx, yy, px, a);
+            }
+        }
+        return;
+    }
+
+    int32_t step_x = (sw > 1 && dw > 1) ? (((sw - 1) << 8) / (dw - 1)) : 0;
+    int32_t step_y = (sh > 1 && dh > 1) ? (((sh - 1) << 8) / (dh - 1)) : 0;
+
     for (int y = 0; y < dh; y++) {
         int yy = dy + y;
         if (yy < cv->cy0 || yy >= cv->cy1) continue;
-        int sy = (y * sh) / dh;
+        int32_t fy = y * step_y;
+        int sy0 = fy >> 8;
+        int sy1 = (sy0 + 1 < sh) ? sy0 + 1 : sy0;
+        uint32_t wy1 = (uint32_t)(fy & 255);
+        uint32_t wy0 = 256U - wy1;
+        const uint32_t *r0 = src + (size_t)sy0 * sw;
+        const uint32_t *r1 = src + (size_t)sy1 * sw;
+
         for (int x = 0; x < dw; x++) {
             int xx = dx + x;
             if (xx < cv->cx0 || xx >= cv->cx1) continue;
-            int sx = (x * sw) / dw;
-            uint32_t px = src[(size_t)sy * sw + sx];
-            uint8_t a = (uint8_t)(px >> 24);
-            if (a > 0) cv_blend_px(cv, xx, yy, px, a);
+            int32_t fx = x * step_x;
+            int sx0 = fx >> 8;
+            int sx1 = (sx0 + 1 < sw) ? sx0 + 1 : sx0;
+            uint32_t wx1 = (uint32_t)(fx & 255);
+            uint32_t wx0 = 256U - wx1;
+
+            uint32_t c00 = r0[sx0], c10 = r0[sx1], c01 = r1[sx0], c11 = r1[sx1];
+            uint32_t w00 = (wx0 * wy0) >> 8, w10 = (wx1 * wy0) >> 8;
+            uint32_t w01 = (wx0 * wy1) >> 8, w11 = (wx1 * wy1) >> 8;
+
+            uint32_t a = (((c00 >> 24) & 0xFF) * w00 + ((c10 >> 24) & 0xFF) * w10 +
+                          ((c01 >> 24) & 0xFF) * w01 + ((c11 >> 24) & 0xFF) * w11) >> 8;
+            if (a == 0) continue;
+            uint32_t r = (((c00 >> 16) & 0xFF) * w00 + ((c10 >> 16) & 0xFF) * w10 +
+                          ((c01 >> 16) & 0xFF) * w01 + ((c11 >> 16) & 0xFF) * w11) >> 8;
+            uint32_t g = (((c00 >> 8)  & 0xFF) * w00 + ((c10 >> 8)  & 0xFF) * w10 +
+                          ((c01 >> 8)  & 0xFF) * w01 + ((c11 >> 8)  & 0xFF) * w11) >> 8;
+            uint32_t b = (( c00        & 0xFF) * w00 + ( c10        & 0xFF) * w10 +
+                          ( c01        & 0xFF) * w01 + ( c11        & 0xFF) * w11) >> 8;
+            uint32_t out = 0xFF000000U | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+            cv_blend_px(cv, xx, yy, out, (uint8_t)a);
         }
     }
+}
+
+void as_app_effective_scale(const AsApp *app, int *sx_pct, int *sy_pct)
+{
+    int z = app ? app->zoom_pct : 100;
+    int dx = (app && app->dpi_x >= 36) ? app->dpi_x : 96;
+    int dy = (app && app->dpi_y >= 36) ? app->dpi_y : 96;
+
+    if (app && app->wb && app->fit_mode != 0) {
+        const AsSheet *sh = as_wb_active(app->wb);
+        if (sh) {
+            int tb_y, tb_h, fb_y, fb_h, grid_y, grid_h, tab_y, status_y;
+            as_ui_layout_metrics(app, &tb_y, &tb_h, &fb_y, &fb_h, &grid_y, &grid_h, &tab_y, &status_y);
+            int avail_w = app->win_w - 50;
+            int avail_h = grid_h - 24;
+            uint32_t mc = sh->cell_count ? sh->max_col : 5;
+            uint32_t mr = sh->cell_count ? sh->max_row : 12;
+            int tot_w = 0, tot_h = 0;
+            for (uint32_t c = 0; c <= mc && c < 40; c++) tot_w += as_sheet_col_width(sh, c);
+            for (uint32_t r = 0; r <= mr && r < 100; r++) tot_h += as_sheet_row_height(sh, r);
+            if (tot_w > 0 && avail_w > 40) {
+                int zw = (avail_w * 100) / tot_w;
+                if (app->fit_mode == 2 && tot_h > 0 && avail_h > 40) {
+                    int zh = (avail_h * 100) / tot_h;
+                    if (zh < zw) zw = zh;
+                }
+                z = zw;
+            }
+        }
+    }
+    if (z < 25) z = 25;
+    if (z > 400) z = 400;
+
+    int ex = (z * dx) / 96;
+    int ey = (z * dy) / 96;
+    if (ex < 25) ex = 25; if (ex > 600) ex = 600;
+    if (ey < 25) ey = 25; if (ey > 600) ey = 600;
+    if (sx_pct) *sx_pct = ex;
+    if (sy_pct) *sy_pct = ey;
 }
 
 /* ==================== Layout Metrics ==================== */
@@ -517,9 +633,12 @@ static void draw_chart(Canvas *cv, const AsWorkbook *wb, const AsSheet *sh, cons
         int cx = px0 + pw / 2, cy = py0 + ph / 2;
         int rad = (pw < ph ? pw : ph) / 2 - 4;
         if (rad < 10) rad = 10;
-        for (int dy = -rad; dy <= rad; dy++) {
-            for (int dx = -rad; dx <= rad; dx++) {
-                if (dx * dx + dy * dy <= rad * rad) {
+        for (int dy = -rad - 1; dy <= rad + 1; dy++) {
+            for (int dx = -rad - 1; dx <= rad + 1; dx++) {
+                double dist = sqrt((double)(dx * dx + dy * dy));
+                if (dist <= (double)rad + 0.5) {
+                    double cov = (double)rad + 0.5 - dist;
+                    if (cov > 1.0) cov = 1.0;
                     double ang = atan2((double)dy, (double)dx);
                     if (ang < 0) ang += 6.28318530718;
                     double frac = ang / 6.28318530718;
@@ -529,34 +648,48 @@ static void draw_chart(Canvas *cv, const AsWorkbook *wb, const AsSheet *sh, cons
                         acc += (vals[i] > 0 ? vals[i] : 0) / sum;
                         if (frac <= acc) { seg = i; break; }
                     }
-                    cv_blend_px(cv, cx + dx, cy + dy, pal[seg % 6], 255);
+                    cv_blend_px(cv, cx + dx, cy + dy, pal[seg % 6], (uint8_t)(cov * 255.0));
                 }
             }
         }
     } else if (o->chart_kind == AS_CHART_LINE) {
+        for (int g = 1; g <= 3; g++) {
+            int gy = py0 + (ph * g) / 4;
+            cv_fill(cv, px0, gy, pw, 1, 0xFFE2E8F0U);
+        }
         cv_line(cv, px0, py0 + ph, px0 + pw, py0 + ph, 0xFF404850U);
         cv_line(cv, px0, py0, px0, py0 + ph, 0xFF404850U);
         double span = (vmax - vmin > 1e-9) ? (vmax - vmin) : 1.0;
-        int prev_x = 0, prev_y = 0;
+        double prev_x = 0, prev_y = 0;
         for (int i = 0; i < nv; i++) {
-            int x = px0 + (nv > 1 ? (i * pw) / (nv - 1) : pw / 2);
-            int y = py0 + ph - (int)(((vals[i] - vmin) / span) * (ph - 4));
-            if (i > 0) cv_line(cv, prev_x, prev_y, x, y, 0xFF2B6CB0U);
-            cv_fill(cv, x - 2, y - 2, 5, 5, 0xFFC53030U);
+            double x = (double)px0 + (nv > 1 ? ((double)i * pw) / (nv - 1) : pw * 0.5);
+            double y = (double)(py0 + ph) - (((vals[i] - vmin) / span) * (ph - 4));
+            if (i > 0) {
+                cv_line_aa(cv, prev_x, prev_y, x, y, 0xFF2B6CB0U);
+                cv_line_aa(cv, prev_x, prev_y + 1.0, x, y + 1.0, 0xFF2B6CB0U);
+            }
+            cv_fill(cv, (int)x - 2, (int)y - 2, 5, 5, 0xFFC53030U);
             prev_x = x; prev_y = y;
         }
     } else {
-        /* BAR chart */
+        /* BAR chart with subtle horizontal gridlines & 3D highlight edge */
+        for (int g = 1; g <= 3; g++) {
+            int gy = py0 + (ph * g) / 4;
+            cv_fill(cv, px0, gy, pw, 1, 0xFFE2E8F0U);
+        }
         cv_line(cv, px0, py0 + ph, px0 + pw, py0 + ph, 0xFF404850U);
         int bw = pw / nv;
-        if (bw < 4) bw = 4;
+        if (bw < 6) bw = 6;
         for (int i = 0; i < nv; i++) {
             double v = vals[i] > 0 ? vals[i] : 0;
-            int bh = (int)((v / vmax) * (ph - 4));
-            int bx = px0 + i * bw + 2;
+            int bh = (int)((v / vmax) * (ph - 6));
+            int bx = px0 + i * bw + 4;
             int by = py0 + ph - bh;
-            cv_fill(cv, bx, by, bw - 4, bh, pal[i % 6]);
-            cv_rect(cv, bx, by, bw - 4, bh, 0xFF202830U);
+            int rw = bw - 8;
+            if (rw < 3) rw = 3;
+            cv_fill(cv, bx, by, rw, bh, pal[i % 6]);
+            cv_fill(cv, bx + 1, by + 1, 2, bh > 2 ? bh - 2 : 0, 0x60FFFFFFU);
+            cv_rect(cv, bx, by, rw, bh, 0xFF202830U);
         }
     }
 }
@@ -613,7 +746,11 @@ void as_render(AsApp *app)
     }
     cv_reset_clip(&cv);
 
-    /* 3. Spreadsheet Grid */
+    /* 3. Spreadsheet Grid (DPI + Zoom + Fit-aware) */
+    int sx_pct = 100, sy_pct = 100;
+    as_app_effective_scale(app, &sx_pct, &sy_pct);
+    int font_scale = (sx_pct < sy_pct) ? sx_pct : sy_pct;
+
     const int row_hdr_w = 46;
     const int col_hdr_h = 20;
     uint32_t sel_c0, sel_r0, sel_c1, sel_r1;
@@ -628,7 +765,7 @@ void as_render(AsApp *app)
     /* Column headers */
     int x = row_hdr_w;
     for (uint32_t c = sh->scroll_col; c < AS_MAX_COLS && x < cv.w; c++) {
-        int cw = (as_sheet_col_width(sh, c) * app->zoom_pct) / 100;
+        int cw = (as_sheet_col_width(sh, c) * sx_pct) / 100;
         if (cw < 16) cw = 16;
         int in_sel = (c >= sel_c0 && c <= sel_c1);
         cv_bevel(&cv, x, grid_y, cw, col_hdr_h, in_sel ? 0xFFAEC6E8U : 0xFFC8CED6U, 0);
@@ -639,10 +776,10 @@ void as_render(AsApp *app)
         x += cw;
     }
 
-    /* Rows & Cells */
+    /* Pass 1: Row headers, backgrounds, gridlines, borders */
     int y = grid_y + col_hdr_h;
     for (uint32_t r = sh->scroll_row; r < AS_MAX_ROWS && y < grid_y + grid_h; r++) {
-        int rh = (as_sheet_row_height(sh, r) * app->zoom_pct) / 100;
+        int rh = (as_sheet_row_height(sh, r) * sy_pct) / 100;
         if (rh < 14) rh = 14;
         int r_sel = (r >= sel_r0 && r <= sel_r1);
         cv_bevel(&cv, 0, y, row_hdr_w, rh, r_sel ? 0xFFAEC6E8U : 0xFFC8CED6U, 0);
@@ -652,7 +789,7 @@ void as_render(AsApp *app)
 
         int cx = row_hdr_w;
         for (uint32_t c = sh->scroll_col; c < AS_MAX_COLS && cx < cv.w; c++) {
-            int cw = (as_sheet_col_width(sh, c) * app->zoom_pct) / 100;
+            int cw = (as_sheet_col_width(sh, c) * sx_pct) / 100;
             if (cw < 16) cw = 16;
             const AsCell *cell = as_sheet_get(sh, c, r);
             int is_sel = (c >= sel_c0 && c <= sel_c1 && r >= sel_r0 && r <= sel_r1);
@@ -660,10 +797,7 @@ void as_render(AsApp *app)
 
             uint32_t bg = 0xFFFFFFFFU;
             if (cell && (cell->style.bg_argb >> 24) > 0) bg = cell->style.bg_argb;
-            if (is_sel && !is_cur) {
-                /* Soft Amiga blue tint over selection */
-                bg = 0xFFDCEBFFU;
-            }
+            if (is_sel && !is_cur) bg = 0xFFDCEBFFU;
             cv_fill(&cv, cx, y, cw, rh, bg);
 
             if (app->wb->show_grid) {
@@ -676,27 +810,58 @@ void as_render(AsApp *app)
                 if (cell->style.border & AS_BORDER_LEFT)   cv_fill(&cv, cx, y, 1, rh, 0xFF202830U);
                 if (cell->style.border & AS_BORDER_RIGHT)  cv_fill(&cv, cx + cw - 1, y, 1, rh, 0xFF202830U);
             }
+            cx += cw;
+        }
+        y += rh;
+    }
+
+    /* Pass 2: Cell text (with Final Calc / Excel overflow across empty right cells) & focus frame */
+    y = grid_y + col_hdr_h;
+    for (uint32_t r = sh->scroll_row; r < AS_MAX_ROWS && y < grid_y + grid_h; r++) {
+        int rh = (as_sheet_row_height(sh, r) * sy_pct) / 100;
+        if (rh < 14) rh = 14;
+        int cx = row_hdr_w;
+        for (uint32_t c = sh->scroll_col; c < AS_MAX_COLS && cx < cv.w; c++) {
+            int cw = (as_sheet_col_width(sh, c) * sx_pct) / 100;
+            if (cw < 16) cw = 16;
+            const AsCell *cell = as_sheet_get(sh, c, r);
+            int is_cur = (c == sh->cur_col && r == sh->cur_row);
 
             if (cell && cell->type != AS_CELL_EMPTY) {
                 char txt[512];
                 as_sheet_format_cell(app->wb, cell, txt, sizeof(txt));
                 if (txt[0]) {
-                    cv_clip(&cv, cx + 2, y + 1, cx + cw - 2, y + rh - 1);
-                    int tw = as_fonts_measure_text(cell->style.font_id, cell->style.font_size,
-                                                   cell->style.flags, txt, app->zoom_pct);
+                    int eff_fid = (cell->style.font_id == 0 && app->default_font_id > 0)
+                                  ? app->default_font_id : cell->style.font_id;
+                    int tw = as_fonts_measure_text(eff_fid, cell->style.font_size,
+                                                   cell->style.flags, txt, font_scale);
                     int align = cell->style.align;
                     if (align == AS_ALIGN_AUTO) {
                         align = (cell->type == AS_CELL_NUMBER || (cell->type == AS_CELL_FORMULA && !cell->is_str_res))
                                 ? AS_ALIGN_RIGHT : AS_ALIGN_LEFT;
                     }
+                    int clip_w = cw;
+                    if (align == AS_ALIGN_LEFT && tw + 8 > cw) {
+                        uint32_t nc = c + 1;
+                        while (nc < AS_MAX_COLS && cx + clip_w < cv.w && clip_w < tw + 12) {
+                            const AsCell *nb = as_sheet_get(sh, nc, r);
+                            if (nb && nb->type != AS_CELL_EMPTY) break;
+                            int ncw = (as_sheet_col_width(sh, nc) * sx_pct) / 100;
+                            if (ncw < 16) ncw = 16;
+                            clip_w += ncw;
+                            nc++;
+                        }
+                    }
+                    cv_clip(&cv, cx + 2, y + 1, cx + clip_w - 2, y + rh - 1);
                     int tx = cx + 4;
                     if (align == AS_ALIGN_RIGHT) tx = cx + cw - tw - 4;
                     else if (align == AS_ALIGN_CENTER) tx = cx + (cw - tw) / 2;
                     if (tx < cx + 2) tx = cx + 2;
-                    int ty = y + (rh - (cell->style.font_size * app->zoom_pct) / 100) / 2;
+                    int px_h = (cell->style.font_size * font_scale) / 100;
+                    int ty = y + (rh - px_h) / 2;
                     if (ty < y + 1) ty = y + 1;
-                    cv_draw_styled_text(&cv, tx, ty, cell->style.font_id, cell->style.font_size,
-                                        cell->style.flags, app->zoom_pct, txt, cell->style.fg_argb);
+                    cv_draw_styled_text(&cv, tx, ty, eff_fid, cell->style.font_size,
+                                        cell->style.flags, font_scale, txt, cell->style.fg_argb);
                     cv_clip(&cv, 0, grid_y, cv.w, grid_y + grid_h);
                 }
             }
@@ -704,7 +869,6 @@ void as_render(AsApp *app)
             if (is_cur) {
                 cv_rect(&cv, cx, y, cw, rh, 0xFF1A52A8U);
                 cv_rect(&cv, cx + 1, y + 1, cw - 2, rh - 2, 0xFF1A52A8U);
-                /* Fill handle square at bottom-right */
                 cv_fill(&cv, cx + cw - 4, y + rh - 4, 5, 5, 0xFF1A52A8U);
             }
             cx += cw;
@@ -720,10 +884,10 @@ void as_render(AsApp *app)
 
     for (int i = 0; i < sh->obj_count; i++) {
         const AsObject *o = &sh->objects[i];
-        int ox = row_hdr_w + ((o->x - scroll_px_x) * app->zoom_pct) / 100;
-        int oy = grid_y + col_hdr_h + ((o->y - scroll_px_y) * app->zoom_pct) / 100;
-        int ow = (o->w * app->zoom_pct) / 100;
-        int oh = (o->h * app->zoom_pct) / 100;
+        int ox = row_hdr_w + ((o->x - scroll_px_x) * sx_pct) / 100;
+        int oy = grid_y + col_hdr_h + ((o->y - scroll_px_y) * sy_pct) / 100;
+        int ow = (o->w * sx_pct) / 100;
+        int oh = (o->h * sy_pct) / 100;
         if (ox + ow < row_hdr_w || oy + oh < grid_y + col_hdr_h || ox > cv.w || oy > grid_y + grid_h)
             continue;
 
@@ -735,6 +899,7 @@ void as_render(AsApp *app)
             if (o->has_border) cv_rect(&cv, ox, oy, ow, oh, o->border_argb);
             const char *txt = (app->editing_textblk && app->selected_obj_id == o->id && app->edit_buf)
                               ? app->edit_buf : (o->text ? o->text : "");
+            int tfid = (o->font_id == 0 && app->default_font_id > 0) ? app->default_font_id : o->font_id;
             cv_clip(&cv, ox + 4, oy + 4, ox + ow - 4, oy + oh - 4);
             int ly = oy + 6;
             const char *p = txt;
@@ -744,9 +909,9 @@ void as_render(AsApp *app)
                 while (*p && *p != '\n' && n < 255) line[n++] = *p++;
                 if (*p == '\n') p++;
                 line[n] = '\0';
-                cv_draw_styled_text(&cv, ox + 6, ly, o->font_id, o->font_size,
-                                    o->style_flags, app->zoom_pct, line, o->fg_argb);
-                ly += ((o->font_size + 4) * app->zoom_pct) / 100;
+                cv_draw_styled_text(&cv, ox + 6, ly, tfid, o->font_size,
+                                    o->style_flags, font_scale, line, o->fg_argb);
+                ly += ((o->font_size + 5) * sy_pct) / 100;
             }
             if (app->editing_textblk && app->selected_obj_id == o->id) {
                 cv_fill(&cv, ox + 6 + (int)app->edit_cursor * 7, oy + 6, 2, 12, 0xFFD02020U);
@@ -782,11 +947,10 @@ void as_render(AsApp *app)
         cv_draw_ui_text(&cv, sx + 9, tab_y + 7, "+", 0xFF104080U, 1);
     }
 
-    /* 6. Status Bar */
+    /* 6. Status Bar (with interactive DPI & Zoom/Fit badge) */
     cv_fill(&cv, 0, status_y, cv.w, 22, 0xFFBAC2CCU);
     cv_fill(&cv, 0, status_y, cv.w, 1, 0xFF555D66U);
     {
-        /* Compute live Sum / Avg / Count for selection */
         double sum = 0.0; int cnt = 0;
         for (uint32_t r = sel_r0; r <= sel_r1 && (r - sel_r0) < 200; r++) {
             for (uint32_t c = sel_c0; c <= sel_c1 && (c - sel_c0) < 50; c++) {
@@ -808,11 +972,12 @@ void as_render(AsApp *app)
         }
         cv_draw_ui_text(&cv, 8, status_y + 7, left_st, 0xFF101820U, 0);
 
-        /* Right zoom & font badge */
         AsCell *ac = as_sheet_get(sh, sh->cur_col, sh->cur_row);
-        int fid = ac ? ac->style.font_id : 0;
-        char right_st[96];
-        snprintf(right_st, sizeof(right_st), "%s | %d%%", as_fonts_name(fid), app->zoom_pct);
+        int fid = (ac && ac->style.font_id > 0) ? ac->style.font_id : app->default_font_id;
+        char right_st[128];
+        const char *fm = (app->fit_mode == 1) ? "FW " : (app->fit_mode == 2 ? "FP " : "");
+        snprintf(right_st, sizeof(right_st), "%s | %s%d%% | %ddpi",
+                 as_fonts_name(fid), fm, sx_pct, app->dpi_x);
         int rw = (int)strlen(right_st) * 7 + 12;
         cv_bevel(&cv, cv.w - rw - 4, status_y + 2, rw, 18, 0xFFD0D6DEU, 1);
         cv_draw_ui_text(&cv, cv.w - rw + 2, status_y + 7, right_st, 0xFF102850U, 0);

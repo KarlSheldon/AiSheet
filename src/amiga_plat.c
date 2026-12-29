@@ -98,9 +98,19 @@ static struct NewMenu as_newmenu[] = {
     { NM_ITEM,  (STRPTR)"Go To Cell...",          (STRPTR)"G", 0, 0, (APTR)AS_CMD_GOTO_CELL },
 
     { NM_TITLE, (STRPTR)"View", 0, 0, 0, 0 },
+    { NM_ITEM,  (STRPTR)"Fit Sheet Width",        0,           0, 0, (APTR)AS_CMD_ZOOM_FIT_WIDTH },
+    { NM_ITEM,  (STRPTR)"Fit Whole Sheet",        0,           0, 0, (APTR)AS_CMD_ZOOM_FIT_SHEET },
+    { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
     { NM_ITEM,  (STRPTR)"Zoom In",                (STRPTR)"+", 0, 0, (APTR)AS_CMD_ZOOM_IN },
     { NM_ITEM,  (STRPTR)"Zoom Out",               (STRPTR)"-", 0, 0, (APTR)AS_CMD_ZOOM_OUT },
+    { NM_ITEM,  (STRPTR)"Zoom 50%",               0,           0, 0, (APTR)AS_CMD_ZOOM_50 },
+    { NM_ITEM,  (STRPTR)"Zoom 75%",               0,           0, 0, (APTR)AS_CMD_ZOOM_75 },
     { NM_ITEM,  (STRPTR)"Zoom 100%",              (STRPTR)"0", 0, 0, (APTR)AS_CMD_ZOOM_100 },
+    { NM_ITEM,  (STRPTR)"Zoom 125%",              0,           0, 0, (APTR)AS_CMD_ZOOM_125 },
+    { NM_ITEM,  (STRPTR)"Zoom 150%",              0,           0, 0, (APTR)AS_CMD_ZOOM_150 },
+    { NM_ITEM,  (STRPTR)"Zoom 200%",              0,           0, 0, (APTR)AS_CMD_ZOOM_200 },
+    { NM_ITEM,  (STRPTR)"Zoom 400%",              0,           0, 0, (APTR)AS_CMD_ZOOM_400 },
+    { NM_ITEM,  (STRPTR)"Cycle DPI (72/96/120/144)", 0,        0, 0, (APTR)AS_CMD_DPI_CYCLE },
     { NM_ITEM,  NM_BARLABEL,                      0,           0, 0, 0 },
     { NM_ITEM,  (STRPTR)"Show Gridlines",         0, CHECKIT | MENUTOGGLE | CHECKED, 0, (APTR)AS_CMD_TOGGLE_GRID },
     { NM_ITEM,  (STRPTR)"Show Formulas",          0, CHECKIT | MENUTOGGLE, 0, (APTR)AS_CMD_TOGGLE_FORMULAS },
@@ -717,17 +727,24 @@ void as_plat_present(AsApp *app)
             ctx->chunky_cap = ctx->chunky_buf ? need : 0;
         }
         if (ctx->chunky_buf) {
+            static const int bayer4[4][4] = {
+                { -24,  +8, -16, +16 },
+                { +24,  -8, +32,   0 },
+                { -12, +20, -20, +12 },
+                { +36,  +4, +28,  -4 }
+            };
             for (int y = 0; y < h; y++) {
                 const uint32_t *src = app->fb + (size_t)y * app->fb_w;
                 uint8_t *dst = ctx->chunky_buf + (size_t)y * w;
+                const int *brow = bayer4[y & 3];
                 for (int x = 0; x < w; x++) {
                     uint32_t px = src[x];
                     int r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, b = px & 0xFF;
-                    int luma = (r * 3 + g * 6 + b) / 10;
-                    if (b > r + 40 && b > g + 20) dst[x] = 3; /* Amiga Blue */
-                    else if (luma > 210) dst[x] = 2;          /* White */
-                    else if (luma < 80)  dst[x] = 1;          /* Black */
-                    else dst[x] = 0;                          /* Grey */
+                    int luma = (r * 30 + g * 59 + b * 11) / 100 + brow[x & 3];
+                    if (b > r + 35 && b > g + 15) dst[x] = 3; /* Amiga Blue accent */
+                    else if (luma > 205) dst[x] = 2;          /* White */
+                    else if (luma < 92)  dst[x] = 1;          /* Black */
+                    else dst[x] = 0;                          /* Workbench Grey */
                 }
             }
             WriteChunkyPixels(ctx->window->RPort,

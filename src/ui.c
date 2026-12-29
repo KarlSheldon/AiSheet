@@ -15,6 +15,10 @@ void as_app_init(AsApp *app)
     app->win_w = 800;
     app->win_h = 600;
     app->zoom_pct = 100;
+    app->dpi_x = 96;
+    app->dpi_y = 96;
+    app->fit_mode = 0;
+    app->default_font_id = 0;
     app->use_toolbar_lib = 1;
     app->use_win_menu = 1;
     app->tabbed_toolbars = 1; /* Tabbed toolbars across the top by default */
@@ -395,14 +399,40 @@ void as_ui_dispatch_cmd(AsApp *app, int cmd)
             break;
 
         case AS_CMD_ZOOM_IN:
-            app->zoom_pct += 15; if (app->zoom_pct > 200) app->zoom_pct = 200;
+            app->fit_mode = 0;
+            app->zoom_pct += 25; if (app->zoom_pct > 400) app->zoom_pct = 400;
             break;
         case AS_CMD_ZOOM_OUT:
-            app->zoom_pct -= 15; if (app->zoom_pct < 50) app->zoom_pct = 50;
+            app->fit_mode = 0;
+            app->zoom_pct -= 25; if (app->zoom_pct < 25) app->zoom_pct = 25;
             break;
-        case AS_CMD_ZOOM_100:
-            app->zoom_pct = 100;
+        case AS_CMD_ZOOM_25:  app->fit_mode = 0; app->zoom_pct = 25;  break;
+        case AS_CMD_ZOOM_50:  app->fit_mode = 0; app->zoom_pct = 50;  break;
+        case AS_CMD_ZOOM_75:  app->fit_mode = 0; app->zoom_pct = 75;  break;
+        case AS_CMD_ZOOM_100: app->fit_mode = 0; app->zoom_pct = 100; break;
+        case AS_CMD_ZOOM_125: app->fit_mode = 0; app->zoom_pct = 125; break;
+        case AS_CMD_ZOOM_150: app->fit_mode = 0; app->zoom_pct = 150; break;
+        case AS_CMD_ZOOM_200: app->fit_mode = 0; app->zoom_pct = 200; break;
+        case AS_CMD_ZOOM_300: app->fit_mode = 0; app->zoom_pct = 300; break;
+        case AS_CMD_ZOOM_400: app->fit_mode = 0; app->zoom_pct = 400; break;
+        case AS_CMD_ZOOM_FIT_WIDTH:
+            app->fit_mode = 1;
+            as_strlcpy(app->status_msg, "Zoom: Fit Sheet Width", sizeof(app->status_msg));
             break;
+        case AS_CMD_ZOOM_FIT_SHEET:
+            app->fit_mode = 2;
+            as_strlcpy(app->status_msg, "Zoom: Fit Whole Sheet", sizeof(app->status_msg));
+            break;
+        case AS_CMD_DPI_CYCLE: {
+            static const int dpis[] = { 72, 96, 120, 144 };
+            int next = 96;
+            for (int i = 0; i < 4; i++) {
+                if (app->dpi_x == dpis[i]) { next = dpis[(i + 1) % 4]; break; }
+            }
+            app->dpi_x = app->dpi_y = next;
+            snprintf(app->status_msg, sizeof(app->status_msg), "Display DPI set to %d", next);
+            break;
+        }
         case AS_CMD_TOGGLE_GRID:
             app->wb->show_grid = !app->wb->show_grid;
             break;

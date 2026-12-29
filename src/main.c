@@ -84,8 +84,12 @@ static void populate_welcome_demo(AsWorkbook *wb)
         }
     }
     as_sheet_set_col_width(sh, 0, 128);
-    as_sheet_add_textblock(sh, "AiSheet Note:\nEditable text block\nDouble-click to edit!", 460, 24, 210, 74);
-    as_sheet_add_chart(sh, AS_CHART_BAR, 4, 3, 4, 5, "Q1 Totals", 460, 112, 240, 150);
+    as_sheet_set_col_width(sh, 1, 96);
+    as_sheet_set_col_width(sh, 2, 96);
+    as_sheet_set_col_width(sh, 3, 96);
+    as_sheet_set_col_width(sh, 4, 102);
+    as_sheet_add_textblock(sh, "AiSheet Note:\nEditable text block\nDouble-click to edit!", 526, 24, 210, 74);
+    as_sheet_add_chart(sh, AS_CHART_BAR, 4, 3, 4, 5, "Q1 Totals", 526, 112, 210, 152);
 
     wb->auto_calc = saved_auto;
     as_wb_recalc(wb);
@@ -97,6 +101,21 @@ int main(int argc, char **argv)
     AsApp app;
     as_app_init(&app);
     as_fonts_scan_defaults(app.font_drawer);
+    /* Prefer crisp anti-aliased TrueType/OpenType outline font as default when available */
+    {
+        int fid = as_fonts_find_by_name("Liberation Sans");
+        if (fid < 0) {
+            for (int i = 0; i < as_fonts_count(); i++) {
+                AsFontInfo fi;
+                if (as_fonts_get_info(i, &fi) &&
+                    (fi.kind == AS_FONTTYPE_TRUETYPE || fi.kind == AS_FONTTYPE_OPENTYPE)) {
+                    fid = i;
+                    break;
+                }
+            }
+        }
+        if (fid >= 0) app.default_font_id = fid;
+    }
 
     const char *input_file = NULL;
     const char *pdf_out = NULL, *pdf_sel_out = NULL, *xlsx_out = NULL, *xls_out = NULL;
@@ -125,6 +144,19 @@ int main(int argc, char **argv)
             app.tabbed_toolbars = 0;
         } else if (strcmp(a, "--no-toolbar") == 0) {
             app.use_toolbar_lib = 0;
+        } else if (strcmp(a, "--zoom") == 0 && i + 1 < argc) {
+            const char *zv = argv[++i];
+            if (as_strcasecmp(zv, "fit-width") == 0) app.fit_mode = 1;
+            else if (as_strcasecmp(zv, "fit-sheet") == 0 || as_strcasecmp(zv, "fit-page") == 0) app.fit_mode = 2;
+            else {
+                int z = atoi(zv);
+                if (z < 25) z = 25; if (z > 400) z = 400;
+                app.fit_mode = 0; app.zoom_pct = z;
+            }
+        } else if (strcmp(a, "--dpi") == 0 && i + 1 < argc) {
+            int d = atoi(argv[++i]);
+            if (d < 36) d = 36; if (d > 288) d = 288;
+            app.dpi_x = app.dpi_y = d;
         } else if (strcmp(a, "--list-fonts") == 0) {
             list_fonts = 1; headless = 1;
         } else if (strcmp(a, "--tab") == 0 && i + 1 < argc) {
