@@ -15,7 +15,11 @@ static uint32_t *g_host_clip_img[AS_HOST_CLIP_UNITS];
 static int       g_host_clip_w[AS_HOST_CLIP_UNITS];
 static int       g_host_clip_h[AS_HOST_CLIP_UNITS];
 
-int  as_plat_init(AsApp *app) { (void)app; return 1; }
+int  as_plat_init(AsApp *app)
+{
+    if (app && !app->arexx_port[0]) as_strlcpy(app->arexx_port, "AISHEET.1", sizeof(app->arexx_port));
+    return 1;
+}
 void as_plat_shutdown(AsApp *app)
 {
     (void)app;
@@ -216,6 +220,11 @@ int as_plat_wb_font_render(void *handle, char ch, uint8_t style_flags,
     *top_out = 7;
     *adv_out = 8 + bold;
     return 1;
+}
+
+int as_plat_arexx_run_script(AsApp *app, const char *path)
+{
+    return as_ui_exec_arexx_file(app, path);
 }
 
 #endif /* !__AMIGA__ */

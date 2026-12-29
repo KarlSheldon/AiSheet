@@ -344,6 +344,8 @@ enum {
     AS_CMD_OBJ_EDIT_TEXT,
 
     AS_CMD_AREXX_RUN = 800,
+    AS_CMD_AREXX_CMD,
+    AS_CMD_AREXX_PORT,
     AS_CMD_HELP
 };
 
@@ -356,7 +358,8 @@ enum {
     AS_MODAL_ABOUT,
     AS_MODAL_HELP,
     AS_MODAL_FONT_PICKER,
-    AS_MODAL_CLIP_HISTORY
+    AS_MODAL_CLIP_HISTORY,
+    AS_MODAL_AREXX_CMD
 };
 
 /* Paste Special modes */
@@ -505,6 +508,7 @@ typedef struct AsApp {
     int         running;
     char        status_msg[160];
     char        font_drawer[256];
+    char        arexx_port[32];  /* Public AmigaOS ARexx port name, e.g. AISHEET.1 */
     void       *plat;
 } AsApp;
 
@@ -660,5 +664,7 @@ void     as_plat_wb_font_close(void *handle);
 int      as_plat_wb_font_render(void *handle, char ch, uint8_t style_flags,
                                 uint8_t **alpha_out, int *w_out, int *h_out,
                                 int *left_out, int *top_out, int *adv_out);
+/* Native AmigaOS ARexx script launcher (via rexxsyslib.library / REXX port) */
+int      as_plat_arexx_run_script(AsApp *app, const char *path);
 
 #endif /* AISHEET_H */

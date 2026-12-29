@@ -47,6 +47,10 @@ Uses **`toolbar.library` v47.1** (window-attached menus `WA_WindowMenu` and dock
   - Insert movable/resizable **Graphics** (IFF ILBM, BMP, PPM, or any Amiga DataType image).
   - Insert **Editable Text Blocks** directly over the sheet (click to select/drag/resize, double-click or press `F2` to edit text inline).
   - Insert live **Bar, Line, and Pie Charts** bound to any cell range.
+- **Full Native AmigaOS ARexx Host (`rexxsyslib.library` v36+, `AISHEET.1`)**:
+  - Opens a public AmigaOS ARexx `MsgPort` (`AISHEET.1`, `AISHEET.2`, ... or custom `--port`) integrated directly into the Intuition `Wait()` event loop, with full `OPTIONS RESULTS` (`CreateArgstring`) replies and `RC` return codes.
+  - **55+ ARexx commands** covering workbook/file I/O (`OPEN`, `SAVE`, `SAVEAS`, `SAVEXLSX`, `SAVEWK1`, `SAVEODS`, `SAVECSV`, `EXPORTPDF`, `EXPORTPDFSEL`), cell/formula/selection access (`SETCELL`, `GETCELL`, `GETRAW`, `GETVALUE`, `GOTO`, `SELECT`, `GETCUR`, `GETSEL`, `DEFINENAME`), sheets/rows/columns (`ADDSHEET`, `SELECTSHEET`, `RENAMESHEET`, `INSERTROW`, `SETCOLWIDTH`), calculation & data tools (`RECALC`, `SORT`, `FILLDOWN`, `FILLRIGHT`, `REMOVEDUPES`, `TRANSPOSE`, `UNDO`, `REDO`), formatting & fonts (`SETBOLD`, `SETALIGN`, `SETFORMAT`, `SETFONT`, `SETFONTSIZE`), clipboard (`COPY`, `COPYCSV`, `PASTE`, `PASTEVALUES`, `PASTEFORMULAS`, `PASTEFORMATS`, `PASTETRANSPOSE`, `SETCLIPUNIT`), objects (`ADDTEXTBLOCK`, `ADDCHART`, `ADDIMAGE`, `DELETEOBJECT`), and view/scaling (`ZOOM`, `SETDPI`, `SCREENSCALE`, `TAB`, `VERSION`, `PORTNAME`).
+  - `ARexx` menu includes **Execute ARexx Script...** (dispatches to RexxMast `REXX` port with automatic built-in batch fallback), **Run ARexx Command...** (interactive command prompt), and **Show ARexx Port Name**.
 
 ## Building
 

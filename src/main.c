@@ -173,6 +173,8 @@ int main(int argc, char **argv)
                 if (sh > 2160) sh = 2160;
                 app.win_w = sw; app.win_h = sh;
             }
+        } else if (strcmp(a, "--port") == 0 && i + 1 < argc) {
+            as_strlcpy(app.arexx_port, argv[++i], sizeof(app.arexx_port));
         } else if (strcmp(a, "--list-fonts") == 0) {
             list_fonts = 1; headless = 1;
         } else if (strcmp(a, "--tab") == 0 && i + 1 < argc) {

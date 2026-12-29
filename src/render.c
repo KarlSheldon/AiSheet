@@ -1155,7 +1155,8 @@ void as_render(AsApp *app)
             cv_draw_ui_text(&cv, dx + 14, dy + dh - 20, "Click or press 1-8 to recall & paste | Esc to close", 0xFF1A4B8CU, 0);
         } else {
             const char *title = (app->modal == AS_MODAL_FIND) ? "Find Text / Value" :
-                                (app->modal == AS_MODAL_GOTO ? "Go To Cell (e.g. C12)" : "Rename Active Sheet");
+                                (app->modal == AS_MODAL_GOTO ? "Go To Cell (e.g. C12)" :
+                                (app->modal == AS_MODAL_AREXX_CMD ? "Run ARexx Command" : "Rename Active Sheet"));
             cv_draw_ui_text(&cv, dx + 10, dy + 9, title, 0xFFFFFFFFU, 1);
             cv_bevel(&cv, dx + 16, dy + 58, dw - 32, 24, 0xFFFFFFFFU, 1);
             cv_draw_ui_text(&cv, dx + 22, dy + 66, app->modal_input, 0xFF101820U, 0);

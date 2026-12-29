@@ -729,6 +729,23 @@ void as_ui_dispatch_cmd(AsApp *app, int cmd)
             }
             break;
         }
+        case AS_CMD_AREXX_RUN:
+            if (as_plat_file_dialog(app, "Execute ARexx Script (.rexx)", 0, path, sizeof(path))) {
+                if (as_plat_arexx_run_script(app, path))
+                    snprintf(app->status_msg, sizeof(app->status_msg), "ARexx executed: %.120s", path);
+                else
+                    as_strlcpy(app->status_msg, "ARexx script failed", sizeof(app->status_msg));
+            }
+            break;
+        case AS_CMD_AREXX_CMD:
+            app->modal = AS_MODAL_AREXX_CMD;
+            app->modal_input[0] = '\0';
+            app->modal_cursor = 0;
+            break;
+        case AS_CMD_AREXX_PORT:
+            snprintf(app->status_msg, sizeof(app->status_msg), "ARexx Port: %s",
+                     app->arexx_port[0] ? app->arexx_port : "AISHEET.1");
+            break;
         case AS_CMD_ABOUT: app->modal = AS_MODAL_ABOUT; break;
         case AS_CMD_HELP:  app->modal = AS_MODAL_HELP; break;
         default: break;
@@ -817,6 +834,15 @@ static void handle_modal_key(AsApp *app, const AsEvent *ev)
                 }
             }
             as_strlcpy(app->status_msg, "Text not found", sizeof(app->status_msg));
+        } else if (app->modal == AS_MODAL_AREXX_CMD && app->modal_input[0]) {
+            char rep[128] = "";
+            int ok = as_ui_exec_arexx_line(app, app->modal_input, rep, sizeof(rep));
+            if (ok) {
+                if (rep[0]) snprintf(app->status_msg, sizeof(app->status_msg), "ARexx OK: %.120s", rep);
+                else as_strlcpy(app->status_msg, "ARexx OK", sizeof(app->status_msg));
+            } else {
+                snprintf(app->status_msg, sizeof(app->status_msg), "ARexx ERR: %.120s", app->modal_input);
+            }
         }
         app->modal = AS_MODAL_NONE;
         app->need_redraw = 1;
@@ -1130,67 +1156,601 @@ void as_ui_handle_event(AsApp *app, const AsEvent *ev_in)
     }
 }
 
-/* ==================== ARexx Command Processor ==================== */
+/* ==================== Full ARexx Command Host (55+ Commands) ==================== */
+
+static int rx_next_tok(const char **p, char *out, size_t cap)
+{
+    const char *s = *p;
+    size_t n = 0;
+    while (*s == ' ' || *s == '\t') s++;
+    if (!*s) { if (cap) out[0] = '\0'; *p = s; return 0; }
+    if (*s == '"' || *s == '\'') {
+        char q = *s++;
+        while (*s && *s != q) {
+            if (n + 1 < cap) out[n++] = *s;
+            s++;
+        }
+        if (*s == q) s++;
+    } else {
+        while (*s && !isspace((unsigned char)*s)) {
+            if (n + 1 < cap) out[n++] = *s;
+            s++;
+        }
+    }
+    if (cap) out[n] = '\0';
+    while (*s == ' ' || *s == '\t') s++;
+    *p = s;
+    return 1;
+}
+
+static int rx_parse_range(const char *s, uint32_t *c0, uint32_t *r0, uint32_t *c1, uint32_t *r1)
+{
+    const char *endp = NULL;
+    if (!as_parse_cell_ref(s, c0, r0, &endp)) return 0;
+    *c1 = *c0; *r1 = *r0;
+    if (endp && (*endp == ':' || (*endp == '.' && endp[1] == '.'))) {
+        endp += (*endp == ':') ? 1 : 2;
+        if (!as_parse_cell_ref(endp, c1, r1, NULL)) return 0;
+    }
+    return 1;
+}
 
 int as_ui_exec_arexx_line(AsApp *app, const char *line, char *reply, size_t rcap)
 {
     if (reply && rcap) reply[0] = '\0';
-    if (!app || !line) return 0;
+    if (!app || !app->wb || !line) return 0;
     while (*line == ' ' || *line == '\t') line++;
     if (!*line || *line == '#' || (line[0] == '/' && line[1] == '*')) return 1;
 
-    char cmd[64];
-    int n = 0;
-    while (*line && !isspace((unsigned char)*line) && n < 63) cmd[n++] = *line++;
-    cmd[n] = '\0';
-    while (*line == ' ' || *line == '\t') line++;
+    /* Strip outer ARexx string quotes if a raw .rexx script line was passed to batch mode */
+    char clean[512];
+    size_t llen = strlen(line);
+    if (llen >= 2 && ((line[0] == '\'' && line[llen - 1] == '\'') ||
+                      (line[0] == '"'  && line[llen - 1] == '"'))) {
+        size_t cl = llen - 2;
+        if (cl >= sizeof(clean)) cl = sizeof(clean) - 1;
+        memcpy(clean, line + 1, cl);
+        clean[cl] = '\0';
+        line = clean;
+    }
 
-    AsSheet *sh = as_wb_active(app->wb);
-    if (as_strcasecmp(cmd, "SETCELL") == 0) {
-        char ref[32]; int rn = 0;
-        while (*line && !isspace((unsigned char)*line) && rn < 31) ref[rn++] = *line++;
-        ref[rn] = '\0';
-        while (*line == ' ' || *line == '\t') line++;
-        uint32_t c, r;
-        if (as_parse_cell_ref(ref, &c, &r, NULL)) {
-            as_sheet_set_cell(app->wb, app->wb->active_sheet, c, r, line, 1);
-            if (reply) as_strlcpy(reply, "OK", rcap);
-            return 1;
-        }
-    } else if (as_strcasecmp(cmd, "GETCELL") == 0) {
-        uint32_t c, r;
-        if (as_parse_cell_ref(line, &c, &r, NULL)) {
-            as_sheet_format_cell(app->wb, as_sheet_get(sh, c, r), reply, rcap);
-            return 1;
-        }
-    } else if (as_strcasecmp(cmd, "RECALC") == 0) {
-        as_wb_recalc(app->wb);
-        if (reply) as_strlcpy(reply, "OK", rcap);
-        return 1;
-    } else if (as_strcasecmp(cmd, "EXPORTPDF") == 0) {
-        int ok = as_export_pdf(app->wb, app->wb->active_sheet, line, 0);
-        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
-        return ok;
-    } else if (as_strcasecmp(cmd, "SAVEXLSX") == 0) {
-        int ok = as_io_save_xlsx(app->wb, line);
-        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
-        return ok;
-    } else if (as_strcasecmp(cmd, "SAVEWK1") == 0) {
-        int ok = as_io_save_wk1(app->wb, app->wb->active_sheet, line);
-        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
-        return ok;
-    } else if (as_strcasecmp(cmd, "SAVECSV") == 0) {
-        int ok = as_io_save_csv(app->wb, app->wb->active_sheet, line, ',');
-        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
-        return ok;
-    } else if (as_strcasecmp(cmd, "TAB") == 0) {
-        if (as_strcasecmp(line, "HOME") == 0) app->active_tab = AS_TAB_HOME;
-        else if (as_strcasecmp(line, "FORMAT") == 0) app->active_tab = AS_TAB_FORMAT;
-        else if (as_strcasecmp(line, "INSERT") == 0) app->active_tab = AS_TAB_INSERT;
-        else if (as_strcasecmp(line, "DATA") == 0) app->active_tab = AS_TAB_DATA;
+    char cmd[64];
+    if (!rx_next_tok(&line, cmd, sizeof(cmd))) return 1;
+
+    /* Ignore Rexx preamble directives when running .rexx files in headless/batch fallback */
+    if (as_strcasecmp(cmd, "OPTIONS") == 0 || as_strcasecmp(cmd, "ADDRESS") == 0 ||
+        as_strcasecmp(cmd, "EXIT") == 0) {
         if (reply) as_strlcpy(reply, "OK", rcap);
         return 1;
     }
+
+    AsSheet *sh = as_wb_active(app->wb);
+    if (!sh) return 0;
+    char a1[256], a2[256], a3[256], a4[256];
+
+    /* ---- Info & Control ---- */
+    if (as_strcasecmp(cmd, "VERSION") == 0) {
+        if (reply) snprintf(reply, rcap, "AiSheet %s", AS_VERSION);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "PORTNAME") == 0) {
+        if (reply) as_strlcpy(reply, app->arexx_port[0] ? app->arexx_port : "AISHEET.1", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "STATUS") == 0) {
+        as_strlcpy(app->status_msg, line, sizeof(app->status_msg));
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "QUIT") == 0) {
+        app->running = 0;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+
+    /* ---- Workbook & File I/O ---- */
+    if (as_strcasecmp(cmd, "NEW") == 0) {
+        as_ui_dispatch_cmd(app, AS_CMD_NEW);
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "OPEN") == 0 || as_strcasecmp(cmd, "LOAD") == 0) {
+        if (rx_next_tok(&line, a1, sizeof(a1)) && as_io_load_auto(app->wb, a1)) {
+            as_strlcpy(app->wb->filename, a1, sizeof(app->wb->filename));
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "SAVE") == 0 || as_strcasecmp(cmd, "SAVEAS") == 0) {
+        const char *p = rx_next_tok(&line, a1, sizeof(a1)) ? a1 : app->wb->filename;
+        if (p && *p && as_io_save_auto(app->wb, p)) {
+            as_strlcpy(app->wb->filename, p, sizeof(app->wb->filename));
+            app->wb->dirty = 0;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "EXPORTPDF") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_export_pdf(app->wb, app->wb->active_sheet, a1, 0);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "EXPORTPDFSEL") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_export_pdf(app->wb, app->wb->active_sheet, a1, 1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEXLSX") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_xlsx(app->wb, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEXLS") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_xls(app->wb, app->wb->active_sheet, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEWK1") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_wk1(app->wb, app->wb->active_sheet, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEODS") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_ods(app->wb, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVESYLK") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_sylk(app->wb, app->wb->active_sheet, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEDIF") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_dif(app->wb, app->wb->active_sheet, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEXML") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_xml(app->wb, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEHTML") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_html(app->wb, app->wb->active_sheet, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEJSON") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_json(app->wb, app->wb->active_sheet, a1);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVECSV") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_csv(app->wb, app->wb->active_sheet, a1, ',');
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVETSV") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_csv(app->wb, app->wb->active_sheet, a1, '\t');
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SAVEFTXT") == 0) {
+        int ok = rx_next_tok(&line, a1, sizeof(a1)) && as_io_save_ftxt(app->wb, app->wb->active_sheet, a1, 0);
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+
+    /* ---- Cell & Selection Access ---- */
+    if (as_strcasecmp(cmd, "SETCELL") == 0) {
+        uint32_t c, r;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && as_parse_cell_ref(a1, &c, &r, NULL)) {
+            as_sheet_set_cell(app->wb, app->wb->active_sheet, c, r, line, 1);
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "GETCELL") == 0) {
+        uint32_t c, r;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && as_parse_cell_ref(a1, &c, &r, NULL)) {
+            as_sheet_format_cell(app->wb, as_sheet_get(sh, c, r), reply, rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "GETRAW") == 0) {
+        uint32_t c, r;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && as_parse_cell_ref(a1, &c, &r, NULL)) {
+            AsCell *cl = as_sheet_get(sh, c, r);
+            if (reply) as_strlcpy(reply, (cl && cl->raw) ? cl->raw : "", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "GETVALUE") == 0) {
+        uint32_t c, r;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && as_parse_cell_ref(a1, &c, &r, NULL)) {
+            AsCell *cl = as_sheet_get(sh, c, r);
+            if (reply) {
+                if (cl && (cl->type == AS_CELL_NUMBER || (cl->type == AS_CELL_FORMULA && !cl->is_str_res)))
+                    snprintf(reply, rcap, "%.12g", cl->num_val);
+                else
+                    as_strlcpy(reply, "0", rcap);
+            }
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "CLEARCELL") == 0) {
+        uint32_t c, r;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && as_parse_cell_ref(a1, &c, &r, NULL)) {
+            as_sheet_clear_cell(app->wb, app->wb->active_sheet, c, r, 1);
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "CLEAR") == 0) {
+        as_ui_dispatch_cmd(app, AS_CMD_CLEAR_CELLS);
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "GOTO") == 0) {
+        uint32_t c, r;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && as_parse_cell_ref(a1, &c, &r, NULL)) {
+            sh->cur_col = sh->sel_c0 = sh->sel_c1 = c;
+            sh->cur_row = sh->sel_r0 = sh->sel_r1 = r;
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "SELECT") == 0) {
+        uint32_t c0, r0, c1, r1;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && rx_parse_range(a1, &c0, &r0, &c1, &r1)) {
+            if (rx_next_tok(&line, a2, sizeof(a2))) as_parse_cell_ref(a2, &c1, &r1, NULL);
+            sh->cur_col = sh->sel_c0 = c0; sh->cur_row = sh->sel_r0 = r0;
+            sh->sel_c1 = c1; sh->sel_r1 = r1;
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "GETCUR") == 0) {
+        char cn[16]; as_col_to_name(sh->cur_col, cn, sizeof(cn));
+        if (reply) snprintf(reply, rcap, "%s%u", cn, (unsigned)(sh->cur_row + 1));
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "GETSEL") == 0) {
+        uint32_t c0, r0, c1, r1;
+        as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+        char n0[16], n1[16];
+        as_col_to_name(c0, n0, sizeof(n0)); as_col_to_name(c1, n1, sizeof(n1));
+        if (reply) snprintf(reply, rcap, "%s%u:%s%u", n0, (unsigned)(r0 + 1), n1, (unsigned)(r1 + 1));
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "DEFINENAME") == 0) {
+        uint32_t c0, r0, c1, r1;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && rx_next_tok(&line, a2, sizeof(a2)) &&
+            rx_parse_range(a2, &c0, &r0, &c1, &r1)) {
+            int ok = as_wb_define_name(app->wb, a1, app->wb->active_sheet, c0, r0, c1, r1);
+            if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+            return ok;
+        }
+        return 0;
+    }
+
+    /* ---- Sheets, Rows & Columns ---- */
+    if (as_strcasecmp(cmd, "ADDSHEET") == 0) {
+        int idx = as_wb_add_sheet(app->wb, rx_next_tok(&line, a1, sizeof(a1)) ? a1 : NULL);
+        if (idx >= 0) {
+            app->need_redraw = 1;
+            if (reply) snprintf(reply, rcap, "%d", idx + 1);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "DELSHEET") == 0) {
+        int idx = rx_next_tok(&line, a1, sizeof(a1)) ? (atoi(a1) - 1) : app->wb->active_sheet;
+        int ok = as_wb_delete_sheet(app->wb, idx);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, ok ? "OK" : "ERR", rcap);
+        return ok;
+    }
+    if (as_strcasecmp(cmd, "SELECTSHEET") == 0) {
+        if (rx_next_tok(&line, a1, sizeof(a1))) {
+            int idx = as_wb_find_sheet(app->wb, a1);
+            if (idx < 0 && isdigit((unsigned char)a1[0])) idx = atoi(a1) - 1;
+            if (idx >= 0 && idx < app->wb->sheet_count) {
+                app->wb->active_sheet = idx;
+                app->need_redraw = 1;
+                if (reply) as_strlcpy(reply, app->wb->sheets[idx]->name, rcap);
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "RENAMESHEET") == 0) {
+        if (rx_next_tok(&line, a1, sizeof(a1)) && a1[0]) {
+            as_strlcpy(sh->name, a1, sizeof(sh->name));
+            app->wb->dirty = 1; app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "GETSHEET") == 0) {
+        if (reply) as_strlcpy(reply, sh->name, rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "GETSHEETCOUNT") == 0) {
+        if (reply) snprintf(reply, rcap, "%d", app->wb->sheet_count);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "INSERTROW") == 0) {
+        uint32_t r = rx_next_tok(&line, a1, sizeof(a1)) ? (uint32_t)(atoi(a1) > 0 ? atoi(a1) - 1 : 0) : sh->cur_row;
+        as_sheet_insert_row(app->wb, app->wb->active_sheet, r);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "DELETEROW") == 0) {
+        uint32_t r = rx_next_tok(&line, a1, sizeof(a1)) ? (uint32_t)(atoi(a1) > 0 ? atoi(a1) - 1 : 0) : sh->cur_row;
+        as_sheet_delete_row(app->wb, app->wb->active_sheet, r);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "INSERTCOL") == 0) {
+        uint32_t c = sh->cur_col;
+        if (rx_next_tok(&line, a1, sizeof(a1))) {
+            uint32_t rtmp; char tmp[32]; snprintf(tmp, sizeof(tmp), "%s1", a1);
+            if (!as_parse_cell_ref(tmp, &c, &rtmp, NULL)) c = (uint32_t)(atoi(a1) > 0 ? atoi(a1) - 1 : 0);
+        }
+        as_sheet_insert_col(app->wb, app->wb->active_sheet, c);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "DELETECOL") == 0) {
+        uint32_t c = sh->cur_col;
+        if (rx_next_tok(&line, a1, sizeof(a1))) {
+            uint32_t rtmp; char tmp[32]; snprintf(tmp, sizeof(tmp), "%s1", a1);
+            if (!as_parse_cell_ref(tmp, &c, &rtmp, NULL)) c = (uint32_t)(atoi(a1) > 0 ? atoi(a1) - 1 : 0);
+        }
+        as_sheet_delete_col(app->wb, app->wb->active_sheet, c);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SETCOLWIDTH") == 0) {
+        if (rx_next_tok(&line, a1, sizeof(a1)) && rx_next_tok(&line, a2, sizeof(a2))) {
+            uint32_t c = 0, rtmp; char tmp[32]; snprintf(tmp, sizeof(tmp), "%s1", a1);
+            if (!as_parse_cell_ref(tmp, &c, &rtmp, NULL)) c = (uint32_t)(atoi(a1) > 0 ? atoi(a1) - 1 : 0);
+            as_sheet_set_col_width(sh, c, atoi(a2));
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "SETROWHEIGHT") == 0) {
+        if (rx_next_tok(&line, a1, sizeof(a1)) && rx_next_tok(&line, a2, sizeof(a2))) {
+            uint32_t r = (uint32_t)(atoi(a1) > 0 ? atoi(a1) - 1 : 0);
+            as_sheet_set_row_height(sh, r, atoi(a2));
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+
+    /* ---- Calculation & Data Handling ---- */
+    if (as_strcasecmp(cmd, "RECALC") == 0) {
+        as_wb_recalc(app->wb); app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "AUTOCALC") == 0) {
+        if (rx_next_tok(&line, a1, sizeof(a1)))
+            app->wb->auto_calc = (as_strcasecmp(a1, "OFF") != 0 && strcmp(a1, "0") != 0);
+        if (reply) as_strlcpy(reply, app->wb->auto_calc ? "ON" : "OFF", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SORT") == 0) {
+        int asc = !(rx_next_tok(&line, a1, sizeof(a1)) && as_strcasecmp(a1, "DESC") == 0);
+        as_sheet_sort_selection(app->wb, app->wb->active_sheet, asc);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "FILLDOWN") == 0)    { as_ui_dispatch_cmd(app, AS_CMD_FILL_DOWN);    if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "FILLRIGHT") == 0)   { as_ui_dispatch_cmd(app, AS_CMD_FILL_RIGHT);   if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "REMOVEDUPES") == 0) { as_ui_dispatch_cmd(app, AS_CMD_REMOVE_DUPES); if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "TRANSPOSE") == 0)   { as_ui_dispatch_cmd(app, AS_CMD_TRANSPOSE);    if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "AUTOSUM") == 0)     { as_ui_dispatch_cmd(app, AS_CMD_AUTOSUM);      if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "UNDO") == 0)        { int ok = as_wb_undo(app->wb); app->need_redraw = 1; if (reply) as_strlcpy(reply, ok ? "OK" : "EMPTY", rcap); return ok; }
+    if (as_strcasecmp(cmd, "REDO") == 0)        { int ok = as_wb_redo(app->wb); app->need_redraw = 1; if (reply) as_strlcpy(reply, ok ? "OK" : "EMPTY", rcap); return ok; }
+
+    /* ---- Formatting & Typography ---- */
+    if (as_strcasecmp(cmd, "SETBOLD") == 0)      { as_ui_dispatch_cmd(app, AS_CMD_STYLE_BOLD);   if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "SETITALIC") == 0)    { as_ui_dispatch_cmd(app, AS_CMD_STYLE_ITALIC); if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "SETUNDERLINE") == 0) { as_ui_dispatch_cmd(app, AS_CMD_STYLE_UNDER);  if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "SETALIGN") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        if (as_strcasecmp(a1, "LEFT") == 0) as_ui_dispatch_cmd(app, AS_CMD_ALIGN_LEFT);
+        else if (as_strcasecmp(a1, "CENTER") == 0) as_ui_dispatch_cmd(app, AS_CMD_ALIGN_CENTER);
+        else if (as_strcasecmp(a1, "RIGHT") == 0) as_ui_dispatch_cmd(app, AS_CMD_ALIGN_RIGHT);
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SETFORMAT") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        if (as_strcasecmp(a1, "FIXED") == 0) as_ui_dispatch_cmd(app, AS_CMD_NFMT_FIXED);
+        else if (as_strcasecmp(a1, "CURRENCY") == 0) as_ui_dispatch_cmd(app, AS_CMD_NFMT_CURRENCY);
+        else if (as_strcasecmp(a1, "PERCENT") == 0) as_ui_dispatch_cmd(app, AS_CMD_NFMT_PERCENT);
+        else if (as_strcasecmp(a1, "SCI") == 0) as_ui_dispatch_cmd(app, AS_CMD_NFMT_SCI);
+        else if (as_strcasecmp(a1, "COMMA") == 0) as_ui_dispatch_cmd(app, AS_CMD_NFMT_COMMA);
+        else if (as_strcasecmp(a1, "DATE") == 0) as_ui_dispatch_cmd(app, AS_CMD_NFMT_DATE);
+        else as_ui_dispatch_cmd(app, AS_CMD_NFMT_GENERAL);
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SETFONT") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        int fid = as_fonts_find_by_name(a1);
+        if (fid < 0) fid = as_fonts_open_file(a1);
+        if (fid >= 0) {
+            apply_style_to_selection(app, st_set_font, (void *)(uintptr_t)fid);
+            if (reply) as_strlcpy(reply, as_fonts_name(fid), rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "SETFONTSIZE") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        int sz = atoi(a1);
+        if (sz >= 6 && sz <= 72) {
+            uint32_t c0, r0, c1, r1;
+            as_sheet_selection_norm(sh, &c0, &r0, &c1, &r1);
+            for (uint32_t r = r0; r <= r1; r++)
+                for (uint32_t c = c0; c <= c1; c++) {
+                    AsCell *cl = as_sheet_get_or_create(sh, c, r);
+                    if (cl) cl->style.font_size = (uint8_t)sz;
+                }
+            app->need_redraw = 1;
+            if (reply) as_strlcpy(reply, "OK", rcap);
+            return 1;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "GETFONTS") == 0) {
+        if (reply) snprintf(reply, rcap, "%d", as_fonts_count());
+        return 1;
+    }
+
+    /* ---- Enhanced Clipboard ---- */
+    if (as_strcasecmp(cmd, "CUT") == 0)            { as_ui_dispatch_cmd(app, AS_CMD_CUT);             if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "COPY") == 0)           { as_ui_dispatch_cmd(app, AS_CMD_COPY);            if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "COPYCSV") == 0)        { as_ui_dispatch_cmd(app, AS_CMD_CLIP_COPY_CSV);   if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "PASTE") == 0)          { as_ui_dispatch_cmd(app, AS_CMD_PASTE);           if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "PASTEVALUES") == 0)    { as_ui_dispatch_cmd(app, AS_CMD_PASTE_VALUES);    if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "PASTEFORMULAS") == 0)  { as_ui_dispatch_cmd(app, AS_CMD_PASTE_FORMULAS);  if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "PASTEFORMATS") == 0)   { as_ui_dispatch_cmd(app, AS_CMD_PASTE_FORMATS);   if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "PASTETRANSPOSE") == 0) { as_ui_dispatch_cmd(app, AS_CMD_PASTE_TRANSPOSE); if (reply) as_strlcpy(reply, "OK", rcap); return 1; }
+    if (as_strcasecmp(cmd, "SETCLIPUNIT") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        int u = atoi(a1);
+        if (u < 0) u = 0;
+        if (u > 9) u %= 10;
+        app->clip_unit = u;
+        as_plat_clip_set_unit(u);
+        if (reply) snprintf(reply, rcap, "%d", u);
+        return 1;
+    }
+
+    /* ---- Embedded Objects (Text Blocks, Charts, Graphics) ---- */
+    if (as_strcasecmp(cmd, "ADDTEXTBLOCK") == 0) {
+        if (rx_next_tok(&line, a1, sizeof(a1)) && rx_next_tok(&line, a2, sizeof(a2)) &&
+            rx_next_tok(&line, a3, sizeof(a3)) && rx_next_tok(&line, a4, sizeof(a4))) {
+            int id = as_sheet_add_textblock(sh, *line ? line : "Text Block",
+                                            atoi(a1), atoi(a2), atoi(a3), atoi(a4));
+            app->selected_obj_id = id; app->wb->dirty = 1; app->need_redraw = 1;
+            if (reply) snprintf(reply, rcap, "%d", id);
+            return id > 0;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "ADDCHART") == 0) {
+        uint32_t c0, r0, c1, r1;
+        if (rx_next_tok(&line, a1, sizeof(a1)) && rx_next_tok(&line, a2, sizeof(a2)) &&
+            rx_parse_range(a2, &c0, &r0, &c1, &r1)) {
+            int kind = AS_CHART_BAR;
+            if (as_strcasecmp(a1, "LINE") == 0) kind = AS_CHART_LINE;
+            else if (as_strcasecmp(a1, "PIE") == 0) kind = AS_CHART_PIE;
+            int id = as_sheet_add_chart(sh, kind, c0, r0, c1, r1, *line ? line : "Chart", 240, 40, 300, 180);
+            app->selected_obj_id = id; app->wb->dirty = 1; app->need_redraw = 1;
+            if (reply) snprintf(reply, rcap, "%d", id);
+            return id > 0;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "ADDIMAGE") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        uint32_t *px = NULL; int iw = 0, ih = 0;
+        if (as_img_load_file(a1, &px, &iw, &ih)) {
+            int ox = rx_next_tok(&line, a2, sizeof(a2)) ? atoi(a2) : 80;
+            int oy = rx_next_tok(&line, a3, sizeof(a3)) ? atoi(a3) : 40;
+            int ow = rx_next_tok(&line, a4, sizeof(a4)) ? atoi(a4) : (iw > 320 ? 320 : iw);
+            int oh = (ih * ow) / (iw ? iw : 1);
+            int id = as_sheet_add_image(sh, px, iw, ih, ox, oy, ow, oh, a1);
+            free(px);
+            app->selected_obj_id = id; app->wb->dirty = 1; app->need_redraw = 1;
+            if (reply) snprintf(reply, rcap, "%d", id);
+            return id > 0;
+        }
+        return 0;
+    }
+    if (as_strcasecmp(cmd, "DELETEOBJECT") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        as_sheet_delete_object(sh, atoi(a1));
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+
+    /* ---- View, Scaling & Toolbars ---- */
+    if (as_strcasecmp(cmd, "ZOOM") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        if (as_strcasecmp(a1, "FITWIDTH") == 0) app->fit_mode = 1;
+        else if (as_strcasecmp(a1, "FITSHEET") == 0 || as_strcasecmp(a1, "FITPAGE") == 0) app->fit_mode = 2;
+        else {
+            int z = atoi(a1); if (z < 25) z = 25; if (z > 400) z = 400;
+            app->fit_mode = 0; app->zoom_pct = z;
+        }
+        app->need_redraw = 1;
+        if (reply) snprintf(reply, rcap, "%d", app->zoom_pct);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SETDPI") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        int d = atoi(a1); if (d < 36) d = 36; if (d > 288) d = 288;
+        app->dpi_x = app->dpi_y = d; app->need_redraw = 1;
+        if (reply) snprintf(reply, rcap, "%d", d);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SCREENSCALE") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        if (as_strcasecmp(a1, "AUTO") == 0) app->ui_scale_pct = 0;
+        else {
+            int s = atoi(a1); if (s < 75) s = 75; if (s > 200) s = 200;
+            app->ui_scale_pct = s;
+        }
+        app->need_redraw = 1;
+        if (reply) snprintf(reply, rcap, "%d", as_app_screen_scale(app));
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "TAB") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        if (as_strcasecmp(a1, "HOME") == 0) app->active_tab = AS_TAB_HOME;
+        else if (as_strcasecmp(a1, "FORMAT") == 0) app->active_tab = AS_TAB_FORMAT;
+        else if (as_strcasecmp(a1, "INSERT") == 0) app->active_tab = AS_TAB_INSERT;
+        else if (as_strcasecmp(a1, "DATA") == 0) app->active_tab = AS_TAB_DATA;
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, "OK", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SHOWGRID") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        app->wb->show_grid = (as_strcasecmp(a1, "OFF") != 0 && strcmp(a1, "0") != 0);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, app->wb->show_grid ? "ON" : "OFF", rcap);
+        return 1;
+    }
+    if (as_strcasecmp(cmd, "SHOWFORMULAS") == 0 && rx_next_tok(&line, a1, sizeof(a1))) {
+        app->wb->show_formulas = (as_strcasecmp(a1, "OFF") != 0 && strcmp(a1, "0") != 0);
+        app->need_redraw = 1;
+        if (reply) as_strlcpy(reply, app->wb->show_formulas ? "ON" : "OFF", rcap);
+        return 1;
+    }
+
     return 0;
 }
 

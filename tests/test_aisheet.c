@@ -500,6 +500,74 @@ int main(void)
         app.win_w = 800; app.win_h = 600; app.ui_scale_pct = 100;
     }
 
+    /* 15. Full ARexx Host Support Tests (55+ Commands & OPTIONS RESULTS Replies) */
+    {
+        char rep[128];
+        as_strlcpy(app.arexx_port, "AISHEET.1", sizeof(app.arexx_port));
+        CHECK(as_ui_exec_arexx_line(&app, "VERSION", rep, sizeof(rep)) && strncmp(rep, "AiSheet", 7) == 0,
+              "ARexx VERSION reply");
+        CHECK(as_ui_exec_arexx_line(&app, "PORTNAME", rep, sizeof(rep)) && strcmp(rep, "AISHEET.1") == 0,
+              "ARexx PORTNAME reply");
+
+        CHECK(as_ui_exec_arexx_line(&app, "ADDSHEET RexxSheet", rep, sizeof(rep)) && atoi(rep) >= 2,
+              "ARexx ADDSHEET");
+        CHECK(as_ui_exec_arexx_line(&app, "SELECTSHEET RexxSheet", rep, sizeof(rep)) && strcmp(rep, "RexxSheet") == 0,
+              "ARexx SELECTSHEET");
+        CHECK(as_ui_exec_arexx_line(&app, "GETSHEET", rep, sizeof(rep)) && strcmp(rep, "RexxSheet") == 0,
+              "ARexx GETSHEET");
+
+        CHECK(as_ui_exec_arexx_line(&app, "SETCELL A1 25", rep, sizeof(rep)), "ARexx SETCELL A1");
+        CHECK(as_ui_exec_arexx_line(&app, "SETCELL A2 75", rep, sizeof(rep)), "ARexx SETCELL A2");
+        CHECK(as_ui_exec_arexx_line(&app, "SETCELL A3 =SUM(A1:A2)", rep, sizeof(rep)), "ARexx SETCELL formula");
+        CHECK(as_ui_exec_arexx_line(&app, "RECALC", rep, sizeof(rep)), "ARexx RECALC");
+        CHECK(as_ui_exec_arexx_line(&app, "GETVALUE A3", rep, sizeof(rep)) && strcmp(rep, "100") == 0,
+              "ARexx GETVALUE formula result");
+        CHECK(as_ui_exec_arexx_line(&app, "GETRAW A3", rep, sizeof(rep)) && strcmp(rep, "=SUM(A1:A2)") == 0,
+              "ARexx GETRAW formula text");
+
+        CHECK(as_ui_exec_arexx_line(&app, "SELECT A1:A3", rep, sizeof(rep)), "ARexx SELECT range");
+        CHECK(as_ui_exec_arexx_line(&app, "GETSEL", rep, sizeof(rep)) && strcmp(rep, "A1:A3") == 0,
+              "ARexx GETSEL range");
+        CHECK(as_ui_exec_arexx_line(&app, "DEFINENAME RexxRange A1:A2", rep, sizeof(rep)), "ARexx DEFINENAME");
+        CHECK(as_ui_exec_arexx_line(&app, "SETCELL B1 =SUM(RexxRange)", rep, sizeof(rep)) &&
+              as_ui_exec_arexx_line(&app, "GETVALUE B1", rep, sizeof(rep)) && strcmp(rep, "100") == 0,
+              "ARexx named range evaluation");
+
+        CHECK(as_ui_exec_arexx_line(&app, "GOTO A3", rep, sizeof(rep)) &&
+              as_ui_exec_arexx_line(&app, "COPY", rep, sizeof(rep)) &&
+              as_ui_exec_arexx_line(&app, "GOTO C3", rep, sizeof(rep)) &&
+              as_ui_exec_arexx_line(&app, "PASTEVALUES", rep, sizeof(rep)) &&
+              as_ui_exec_arexx_line(&app, "GETRAW C3", rep, sizeof(rep)) && strcmp(rep, "100") == 0,
+              "ARexx GOTO + COPY + PASTEVALUES");
+        CHECK(as_ui_exec_arexx_line(&app, "SETCLIPUNIT 4", rep, sizeof(rep)) && strcmp(rep, "4") == 0 &&
+              as_plat_clip_get_unit() == 4, "ARexx SETCLIPUNIT");
+        as_ui_exec_arexx_line(&app, "SETCLIPUNIT 0", rep, sizeof(rep));
+
+        CHECK(as_ui_exec_arexx_line(&app, "ADDTEXTBLOCK 20 20 180 60 ARexx Note", rep, sizeof(rep)) && atoi(rep) > 0,
+              "ARexx ADDTEXTBLOCK returns object ID");
+        int tb_id = atoi(rep);
+        CHECK(as_ui_exec_arexx_line(&app, "ADDCHART BAR A1:A3 ARexx Chart", rep, sizeof(rep)) && atoi(rep) > 0,
+              "ARexx ADDCHART returns object ID");
+        CHECK(as_ui_exec_arexx_line(&app, "DELETEOBJECT", rep, sizeof(rep)) == 0, "ARexx DELETEOBJECT rejects missing arg");
+        char delcmd[32]; snprintf(delcmd, sizeof(delcmd), "DELETEOBJECT %d", tb_id);
+        CHECK(as_ui_exec_arexx_line(&app, delcmd, rep, sizeof(rep)), "ARexx DELETEOBJECT");
+
+        CHECK(as_ui_exec_arexx_line(&app, "ZOOM 150", rep, sizeof(rep)) && app.zoom_pct == 150, "ARexx ZOOM");
+        CHECK(as_ui_exec_arexx_line(&app, "SETDPI 120", rep, sizeof(rep)) && app.dpi_x == 120, "ARexx SETDPI");
+        CHECK(as_ui_exec_arexx_line(&app, "SCREENSCALE 125", rep, sizeof(rep)) && app.ui_scale_pct == 125, "ARexx SCREENSCALE");
+        CHECK(as_ui_exec_arexx_line(&app, "SAVEAS build/host/arexx_out.json", rep, sizeof(rep)), "ARexx SAVEAS JSON");
+
+        /* Run a multi-line .rexx script with OPTIONS RESULTS & ADDRESS preamble */
+        FILE *rf = fopen("build/host/test_macro.rexx", "w");
+        if (rf) {
+            fputs("/* AiSheet test macro */\nOPTIONS RESULTS\nADDRESS 'AISHEET.1'\n'SETCELL D1 42'\n'RECALC'\nEXIT\n", rf);
+            fclose(rf);
+        }
+        CHECK(as_plat_arexx_run_script(&app, "build/host/test_macro.rexx") &&
+              as_ui_exec_arexx_line(&app, "GETVALUE D1", rep, sizeof(rep)) && strcmp(rep, "42") == 0,
+              "ARexx script execution with OPTIONS RESULTS / ADDRESS preamble");
+    }
+
     as_app_shutdown(&app);
     printf("ALL %d AISHEET REGRESSION TESTS PASSED!\n", g_pass);
     return 0;
